@@ -71,20 +71,28 @@ In the public example, search for `Canal Universidad` to try a live channel.
 
 For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers. `fftv` also remembers the selected channel and the list width, and opens with them next time.
 
-The channel list sits on the left and the player on the right. Drag the border between them, or press `<` and `>`, to resize. `fftv` remembers the width.
+Tabs across the top switch between **Live**, **Movies** and **Series**. A tab appears only when the source has that section, so a provider without movies or series simply shows Live. Xtream providers load Movies and Series in the background. M3U playlists get the same tabs: entries whose URL starts with `/movie/` or `/series/` go under Movies and Series.
+
+Live channels show what is on air in the list, and the details panel shows the programme guide with a progress bar. Guides load for the rows on screen, only for channels the provider gives a guide ID. Movies and series show their rating, genre and plot. Press Enter on a series to list its episodes by season; finishing an episode starts the next one.
+
+The list sits on the left and the player and details on the right. Drag the border between them, or press `<` and `>`, to resize. `fftv` remembers the width.
 
 | Key | Action |
 | --- | --- |
-| ↑ ↓, PgUp, PgDn, mouse wheel | Move through channels |
-| Enter or double-click | Play the selected channel |
+| ↑ ↓, PgUp, PgDn, mouse wheel | Move through the list |
+| Tab, Shift+Tab, `1`–`3` or click a tab | Switch between Live, Movies and Series |
+| Enter or double-click | Play the selection, or open a series |
 | Space or click the video | Pause or resume |
+| ← → (Shift for a minute) | Seek 10 seconds back or forward in movies and episodes |
 | `f` | Maximize the video or return to the list |
-| `<` `>` or drag the border | Make the channel list narrower or wider |
-| `/` | Search by channel name, group, or ID. Enter or Esc finishes |
-| Tab or click **Favorites** | Show only favorites |
+| `<` `>` or drag the border | Make the list narrower or wider |
+| `/` | Search by name, group, or ID. Enter or Esc finishes |
+| `v` or click **Favorites** | Show only favorites |
 | Ctrl+F or click the star | Save or remove a favorite |
-| Esc | Leave full screen, then search, then clear the query, then quit |
+| Esc | Leave full screen, then search, then clear the query, then close a series, then quit |
 | `q` or Ctrl+C | Quit |
+
+Seeking restarts the stream at the new position, so it needs a server that supports ranged requests, and the clock is approximate. Live channels cannot seek.
 
 Pausing a live channel stops reading the stream, so some providers drop the connection after a long pause. Select the channel again to reconnect.
 

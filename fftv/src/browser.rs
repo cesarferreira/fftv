@@ -1,5 +1,6 @@
 use crate::favorites::Favorites;
 use crate::memory::Memory;
+use crate::view::{Status, View};
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -11,29 +12,58 @@ use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ffkitty::{Area, Input, Options, Player, Poll};
-use fftv::catalog::Channel;
+use fftv::catalog::{self, Channel, Kind};
+use fftv::xtream::{EpgProgramme, XtreamClient};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often the interface wakes when nothing else is due.
 const IDLE: Duration = Duration::from_millis(100);
+/// How long the visible rows must hold still before their guides load.
+const SETTLE: Duration = Duration::from_millis(250);
+/// Programmes fetched per channel.
+const GUIDE_LIMIT: u32 = 8;
+const GUIDE_WORKERS: usize = 4;
+const ACCENT: Color = Color::Cyan;
+const SELECTED_BG: Color = Color::Indexed(236);
+const SEEK: Duration = Duration::from_secs(10);
+const SEEK_FAR: Duration = Duration::from_secs(60);
+
+/// Results from background threads.
+enum Msg {
+    Library(Kind, Result<Vec<Channel>>),
+    Episodes(String, Result<Vec<Channel>>),
+    Guide(u64, Vec<EpgProgramme>),
+}
+
+enum Guide {
+    Loading,
+    Ready(Vec<EpgProgramme>),
+}
 
 pub fn browse(
     channels: Vec<Channel>,
+    client: Option<Arc<XtreamClient>>,
     favorites: Favorites,
     memory: &Memory,
     options: Options,
     interrupted: &AtomicBool,
 ) -> Result<()> {
-    let mut browser = Browser::new(channels, favorites);
+    let (tx, rx) = mpsc::channel();
+    let mut browser = Browser::new(channels, client, favorites, tx);
+    browser.start_loading();
     if let Some(key) = memory.last_channel.load() {
         browser.select_key(&key);
     }
@@ -47,10 +77,24 @@ pub fn browse(
     let mut dirty = true;
     // Where the current frame is drawn; `None` forces the next draw.
     let mut placed: Option<Rect> = None;
+    let mut queued: Option<Action> = None;
 
     while !interrupted.load(Ordering::Relaxed) {
+        while let Ok(msg) = rx.try_recv() {
+            browser.receive(msg);
+            dirty = true;
+        }
+        dirty |= browser.fetch_guides(areas.list.height);
+        // The clock and progress bar move without any input.
+        if playback
+            .as_ref()
+            .is_some_and(|p| p.started && !p.player.paused())
+        {
+            dirty |= browser.clock_tick.elapsed() >= Duration::from_secs(1);
+        }
         if dirty {
-            let state = playback.as_ref().map(Playback::state);
+            browser.clock_tick = Instant::now();
+            let state = playback.as_ref().map(|p| p.state(&browser));
             session
                 .terminal
                 .draw(|frame| areas = browser.draw(frame, state.as_ref()))?;
@@ -73,6 +117,7 @@ pub fn browse(
                     }
                     if !playing.started {
                         playing.started = true;
+                        playing.since = Some(Instant::now());
                         dirty = true;
                     }
                     wait = Duration::ZERO;
@@ -80,44 +125,54 @@ pub fn browse(
                 Poll::Wait(next) => wait = next.min(IDLE),
                 Poll::Ended => {
                     let ended = playback.take().expect("playback is active");
-                    browser.message = ended
-                        .player
-                        .finish()
-                        .err()
-                        .map(|error| format!("{}: {error:#}", ended.name));
+                    let (kind, name) = (ended.kind, ended.name.clone());
+                    let result = ended.player.finish();
                     browser.fullscreen = false;
                     ffkitty::clear_image(session.backend(), image_id)?;
                     placed = None;
                     dirty = true;
+                    match result {
+                        // Binge: roll into the next episode.
+                        Ok(()) if kind == Kind::Episode && browser.next_episode() => {
+                            browser.fullscreen = ended.fullscreen;
+                            queued = Some(Action::Play);
+                        }
+                        Ok(()) => browser.message = None,
+                        Err(error) => browser.message = Some(format!("{name}: {error:#}")),
+                    }
                 }
             }
         }
 
-        if !event::poll(wait)? {
-            continue;
-        }
-        let action = match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                browser.key(key, areas.list.height)
+        let action = if let Some(action) = queued.take() {
+            action
+        } else {
+            if !event::poll(wait)? {
+                continue;
             }
-            Event::Mouse(mouse)
-                if matches!(
-                    mouse.kind,
-                    MouseEventKind::Down(MouseButton::Left)
-                        | MouseEventKind::Drag(MouseButton::Left)
-                        | MouseEventKind::Up(MouseButton::Left)
-                        | MouseEventKind::ScrollUp
-                        | MouseEventKind::ScrollDown
-                ) =>
-            {
-                browser.mouse(mouse, areas)
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    browser.key(key, areas.list.height)
+                }
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::Drag(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    ) =>
+                {
+                    browser.mouse(mouse, areas)
+                }
+                Event::Resize(..) => {
+                    // Resizing clears the screen, which removes the image.
+                    placed = None;
+                    Action::Continue
+                }
+                _ => continue,
             }
-            Event::Resize(..) => {
-                // Resizing clears the screen, which removes the image.
-                placed = None;
-                Action::Continue
-            }
-            _ => continue,
         };
         dirty = true;
         match action {
@@ -127,29 +182,31 @@ pub fn browse(
                 let Some(channel) = browser.selected() else {
                     continue;
                 };
-                let name = channel.name.clone();
-                let input = Input::Url(OsString::from(channel.url.as_str()));
+                let target = Target::of(channel);
                 // Remembering is a convenience, so a failure must not stop playback.
                 let _ = memory.last_channel.save(&channel.key);
+                if let Some(id) = target.stream_id {
+                    browser.want_guide(id);
+                }
                 // Stop the old stream before the new one claims the audio device.
                 drop(playback.take());
                 ffkitty::clear_image(session.backend(), image_id)?;
                 placed = None;
                 browser.message = None;
-                match Player::start(&input, options) {
-                    Ok(player) => {
-                        playback = Some(Playback {
-                            player,
-                            name,
-                            started: false,
-                        });
-                    }
-                    Err(error) => browser.message = Some(format!("{name}: {error:#}")),
+                match Playback::start(target, Duration::ZERO, options, browser.fullscreen) {
+                    Ok(started) => playback = Some(started),
+                    Err(error) => browser.message = Some(format!("{error:#}")),
                 }
             }
             Action::TogglePause => {
                 if let Some(playing) = &mut playback {
-                    playing.player.toggle_pause();
+                    playing.toggle_pause();
+                }
+            }
+            Action::Seek(forward, by) => {
+                if let Some(playing) = playback.take() {
+                    playback = playing.seek(forward, by, options, &mut browser.message);
+                    placed = None;
                 }
             }
             Action::Resized => {
@@ -178,18 +235,128 @@ fn cells(area: Rect) -> Area {
     }
 }
 
+/// What to play, copied out of the catalog.
+#[derive(Clone)]
+struct Target {
+    name: String,
+    kind: Kind,
+    url: String,
+    runtime: Option<Duration>,
+    /// Live stream ID, for the programme guide.
+    stream_id: Option<u64>,
+}
+
+impl Target {
+    fn of(channel: &Channel) -> Self {
+        Self {
+            name: channel.name.clone(),
+            kind: channel.kind,
+            url: channel.url.to_string(),
+            runtime: channel.runtime,
+            stream_id: (channel.kind == Kind::Live)
+                .then(|| channel.xtream.as_ref().map(|ids| ids.stream_id))
+                .flatten(),
+        }
+    }
+}
+
 struct Playback {
     player: Player,
+    target: Target,
     name: String,
+    kind: Kind,
     started: bool,
+    fullscreen: bool,
+    /// Where in the programme playback began.
+    offset: Duration,
+    /// Time spent playing before the current run.
+    played: Duration,
+    /// When the current run of playing began; `None` while paused or connecting.
+    since: Option<Instant>,
 }
 
 impl Playback {
-    fn state(&self) -> NowPlaying {
+    fn start(target: Target, offset: Duration, options: Options, fullscreen: bool) -> Result<Self> {
+        let input = Input::Url(OsString::from(&target.url));
+        let player = Player::start(
+            &input,
+            Options {
+                start: offset,
+                ..options
+            },
+        )?;
+        Ok(Self {
+            player,
+            name: target.name.clone(),
+            kind: target.kind,
+            target,
+            started: false,
+            fullscreen,
+            offset,
+            played: Duration::ZERO,
+            since: None,
+        })
+    }
+
+    fn position(&self) -> Duration {
+        self.offset + self.played + self.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
+    fn toggle_pause(&mut self) {
+        let paused = self.player.toggle_pause();
+        if !self.started {
+            return;
+        }
+        if paused {
+            self.played += self.since.take().map_or(Duration::ZERO, |s| s.elapsed());
+        } else {
+            self.since = Some(Instant::now());
+        }
+    }
+
+    /// Restarts playback `by` earlier or later. Live streams cannot seek.
+    fn seek(
+        self,
+        forward: bool,
+        by: Duration,
+        options: Options,
+        message: &mut Option<String>,
+    ) -> Option<Self> {
+        if self.kind == Kind::Live || !self.started {
+            return Some(self);
+        }
+        let now = self.position();
+        let mut to = if forward {
+            now + by
+        } else {
+            now.saturating_sub(by)
+        };
+        if let Some(runtime) = self.target.runtime {
+            to = to.min(runtime.saturating_sub(Duration::from_secs(5)));
+        }
+        let (target, fullscreen) = (self.target.clone(), self.fullscreen);
+        drop(self);
+        match Playback::start(target, to, options, fullscreen) {
+            Ok(playback) => Some(playback),
+            Err(error) => {
+                *message = Some(format!("{error:#}"));
+                None
+            }
+        }
+    }
+
+    fn state(&self, browser: &Browser) -> NowPlaying {
         NowPlaying {
             name: self.name.clone(),
+            kind: self.kind,
             started: self.started,
             paused: self.player.paused(),
+            position: self.position(),
+            runtime: self.target.runtime,
+            programme: self
+                .target
+                .stream_id
+                .and_then(|id| browser.current_programme(id)),
         }
     }
 }
@@ -197,8 +364,13 @@ impl Playback {
 /// What the player pane shows.
 struct NowPlaying {
     name: String,
+    kind: Kind,
     started: bool,
     paused: bool,
+    position: Duration,
+    runtime: Option<Duration>,
+    /// Title of the programme on air, for live channels.
+    programme: Option<String>,
 }
 
 struct Session {
@@ -269,6 +441,8 @@ enum Action {
     Play,
     TogglePause,
     ToggleFullscreen,
+    /// Jump forward (`true`) or back by this much.
+    Seek(bool, Duration),
     /// The list width changed and should be remembered.
     Resized,
 }
@@ -283,10 +457,20 @@ fn clamp_width(percent: u16) -> u16 {
 }
 
 struct Browser {
-    channels: Vec<Channel>,
+    /// Live, Movies and Series, in that order; sections a source lacks
+    /// are absent or hidden.
+    tabs: Vec<View>,
+    active: usize,
+    /// The episodes of an opened series, shown over the Series tab.
+    drill: Option<View>,
     favorites: Favorites,
-    favorites_only: bool,
-    query: String,
+    client: Option<Arc<XtreamClient>>,
+    tx: Sender<Msg>,
+    guides: HashMap<u64, Guide>,
+    guide_queue: Option<Sender<u64>>,
+    /// The rows last seen and when they last changed, to wait for scrolling to stop.
+    viewport: (usize, usize, Instant),
+    clock_tick: Instant,
     /// Whether typing goes into the search box.
     searching: bool,
     /// Whether the video fills the terminal.
@@ -295,97 +479,330 @@ struct Browser {
     list_width: u16,
     /// Whether the divider is being dragged.
     resizing: bool,
-    visible: Vec<usize>,
-    list: ListState,
+    tab_hits: Vec<(Rect, usize)>,
     last_click: Option<(usize, Instant)>,
     message: Option<String>,
 }
 
 impl Browser {
-    fn new(channels: Vec<Channel>, favorites: Favorites) -> Self {
+    fn new(
+        channels: Vec<Channel>,
+        client: Option<Arc<XtreamClient>>,
+        favorites: Favorites,
+        tx: Sender<Msg>,
+    ) -> Self {
+        let mut live = Vec::new();
+        let mut movies = Vec::new();
+        let mut series = Vec::new();
+        for channel in channels {
+            match channel.kind {
+                Kind::Live => live.push(channel),
+                Kind::Movie => movies.push(channel),
+                Kind::Series | Kind::Episode => series.push(channel),
+            }
+        }
+        // A provider's other sections load in the background.
+        let mut tabs = vec![View::new("Live", Kind::Live, live, Status::Ready)];
+        for (title, kind, items) in [
+            ("Movies", Kind::Movie, movies),
+            ("Series", Kind::Series, series),
+        ] {
+            if client.is_some() || !items.is_empty() {
+                let status = if client.is_some() {
+                    Status::Loading
+                } else {
+                    Status::Ready
+                };
+                tabs.push(View::new(title, kind, items, status));
+            }
+        }
         let mut browser = Self {
-            channels,
+            tabs,
+            active: 0,
+            drill: None,
             favorites,
-            favorites_only: false,
-            query: String::new(),
+            client,
+            tx,
+            guides: HashMap::new(),
+            guide_queue: None,
+            viewport: (0, 0, Instant::now()),
+            clock_tick: Instant::now(),
             searching: false,
             fullscreen: false,
             list_width: LIST_WIDTH,
             resizing: false,
-            visible: Vec::new(),
-            list: ListState::default(),
+            tab_hits: Vec::new(),
             last_click: None,
             message: None,
         };
-        browser.filter(None);
+        for index in 0..browser.tabs.len() {
+            browser.tabs[index].filter(&browser.favorites, None);
+        }
+        // A playlist with only movies should not open on an empty Live tab.
+        if browser.tabs[0].items.is_empty() {
+            browser.active = browser
+                .tabs
+                .iter()
+                .position(|t| !t.items.is_empty())
+                .unwrap_or(0);
+        }
         browser
     }
 
-    fn selected(&self) -> Option<&Channel> {
-        let index = *self.visible.get(self.list.selected()?)?;
-        self.channels.get(index)
+    /// Starts everything that loads in the background: the provider's movies
+    /// and series, and the pool that fetches programme guides.
+    fn start_loading(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        for kind in [Kind::Movie, Kind::Series] {
+            let (client, tx) = (Arc::clone(&client), self.tx.clone());
+            thread::spawn(move || {
+                let result = match kind {
+                    Kind::Movie => catalog::load_movies(&client),
+                    _ => catalog::load_series(&client),
+                };
+                let _ = tx.send(Msg::Library(kind, result));
+            });
+        }
+        let (queue, jobs) = mpsc::channel::<u64>();
+        let jobs = Arc::new(Mutex::new(jobs));
+        for _ in 0..GUIDE_WORKERS {
+            let (client, tx, jobs) = (Arc::clone(&client), self.tx.clone(), Arc::clone(&jobs));
+            thread::spawn(move || {
+                loop {
+                    let Ok(id) = jobs.lock().expect("guide queue").recv() else {
+                        break;
+                    };
+                    // An unreachable or empty guide is shown as having no data.
+                    let listings = client.short_epg(id, Some(GUIDE_LIMIT)).unwrap_or_default();
+                    if tx.send(Msg::Guide(id, listings)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        self.guide_queue = Some(queue);
     }
 
-    /// Selects the channel with `key` if it is in the list, keeping the
-    /// first channel selected otherwise.
-    fn select_key(&mut self, key: &str) {
-        if let Some(index) = self.channels.iter().position(|channel| channel.key == key) {
-            self.filter(Some(index));
+    fn receive(&mut self, msg: Msg) {
+        match msg {
+            Msg::Library(kind, result) => {
+                let Some(index) = self.tabs.iter().position(|tab| tab.kind == kind) else {
+                    return;
+                };
+                let tab = &mut self.tabs[index];
+                tab.status = Status::Ready;
+                match result {
+                    Ok(items) => {
+                        tab.items = items;
+                        tab.filter(&self.favorites, None);
+                    }
+                    // Not every provider offers every section.
+                    Err(error) => {
+                        self.message = Some(format!("{}: {error:#}", tab.title));
+                    }
+                }
+                if self.tabs[self.active].items.is_empty()
+                    && matches!(self.tabs[self.active].status, Status::Ready)
+                {
+                    self.active = 0;
+                }
+            }
+            Msg::Episodes(key, result) => {
+                let Some(drill) = self.drill.as_mut().filter(|d| d.title == key) else {
+                    return;
+                };
+                drill.status = Status::Ready;
+                match result {
+                    Ok(items) => {
+                        drill.items = items;
+                        drill.filter(&self.favorites, None);
+                    }
+                    Err(error) => {
+                        self.message = Some(format!("{error:#}"));
+                        self.drill = None;
+                    }
+                }
+            }
+            Msg::Guide(id, listings) => {
+                self.guides.insert(id, Guide::Ready(listings));
+            }
         }
     }
 
-    fn filter(&mut self, preserve: Option<usize>) {
-        let query = self.query.trim().to_lowercase();
-        self.visible.clear();
-        self.visible.extend(
-            self.channels
-                .iter()
-                .enumerate()
-                .filter_map(|(index, channel)| {
-                    ((!self.favorites_only || self.favorites.contains(&channel.key))
-                        && channel.matches(&query))
-                    .then_some(index)
-                }),
-        );
-        let selected =
-            preserve.and_then(|index| self.visible.iter().position(|&entry| entry == index));
-        self.list = ListState::default()
-            .with_selected(selected.or((!self.visible.is_empty()).then_some(0)));
-        self.last_click = None;
+    /// Tabs worth showing: loaded ones with entries, and those still loading.
+    fn shown_tabs(&self) -> Vec<usize> {
+        (0..self.tabs.len())
+            .filter(|&i| {
+                let tab = &self.tabs[i];
+                !tab.items.is_empty() || matches!(tab.status, Status::Loading) || i == self.active
+            })
+            .collect()
+    }
+
+    fn view(&self) -> &View {
+        self.drill.as_ref().unwrap_or(&self.tabs[self.active])
+    }
+
+    fn view_mut(&mut self) -> &mut View {
+        self.drill.as_mut().unwrap_or(&mut self.tabs[self.active])
+    }
+
+    fn selected(&self) -> Option<&Channel> {
+        self.view().selected().filter(|c| c.kind != Kind::Series)
+    }
+
+    /// Selects the entry with `key` if it is in a list, keeping the
+    /// first entry selected otherwise.
+    fn select_key(&mut self, key: &str) {
+        for (tab, view) in self.tabs.iter_mut().enumerate() {
+            if let Some(index) = view.items.iter().position(|item| item.key == key) {
+                view.filter(&self.favorites, Some(index));
+                self.active = tab;
+                return;
+            }
+        }
+    }
+
+    fn switch_tab(&mut self, step: isize) {
+        let shown = self.shown_tabs();
+        if let Some(at) = shown.iter().position(|&i| i == self.active) {
+            self.active = shown[(at as isize + step).rem_euclid(shown.len() as isize) as usize];
+            self.drill = None;
+            self.last_click = None;
+        }
     }
 
     fn move_selection(&mut self, amount: isize) {
-        if let Some(index) = self.list.selected() {
-            let next = index
-                .saturating_add_signed(amount)
-                .min(self.visible.len().saturating_sub(1));
-            self.list.select(Some(next));
-        }
+        self.view_mut().move_selection(amount);
         self.last_click = None;
     }
 
     fn toggle_view(&mut self) {
-        self.favorites_only = !self.favorites_only;
-        let selected = self
-            .list
-            .selected()
-            .and_then(|index| self.visible.get(index).copied());
-        self.filter(selected);
+        let favorites = &self.favorites;
+        let view = self.drill.as_mut().unwrap_or(&mut self.tabs[self.active]);
+        view.favorites_only = !view.favorites_only;
+        let selected = view.selected_index();
+        view.filter(favorites, selected);
+        self.last_click = None;
     }
 
     fn toggle_favorite(&mut self) {
-        let Some(selection) = self
-            .list
-            .selected()
-            .and_then(|index| self.visible.get(index).copied())
-        else {
+        let Some(selection) = self.view().selected_index() else {
             return;
         };
-        let result = self.favorites.toggle(&self.channels[selection].key);
+        let key = self.view().items[selection].key.clone();
+        let result = self.favorites.toggle(&key);
         self.message = result.err().map(|error| format!("{error:#}"));
-        if self.favorites_only {
-            self.filter(Some(selection));
+        if self.view().favorites_only {
+            let favorites = &self.favorites;
+            let view = self.drill.as_mut().unwrap_or(&mut self.tabs[self.active]);
+            view.filter(favorites, Some(selection));
         }
+    }
+
+    /// Enter: play the selection, or open a series.
+    fn activate(&mut self) -> Action {
+        let Some(item) = self.view().selected() else {
+            return Action::Continue;
+        };
+        if item.kind != Kind::Series {
+            return Action::Play;
+        }
+        let Some(client) = self.client.clone() else {
+            return Action::Continue;
+        };
+        let series = Channel::clone(item);
+        let mut drill = View::new(&series.name, Kind::Series, Vec::new(), Status::Loading);
+        drill.filter(&self.favorites, None);
+        self.drill = Some(drill);
+        let (tx, title) = (self.tx.clone(), series.name.clone());
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Episodes(
+                title,
+                catalog::load_episodes(&client, &series),
+            ));
+        });
+        Action::Continue
+    }
+
+    /// Moves to the episode after the selected one, if there is one.
+    fn next_episode(&mut self) -> bool {
+        let Some(drill) = &mut self.drill else {
+            return false;
+        };
+        let Some(next) = drill
+            .list
+            .selected()
+            .map(|i| i + 1)
+            .filter(|&i| i < drill.visible.len())
+        else {
+            return false;
+        };
+        drill.list.select(Some(next));
+        true
+    }
+
+    fn want_guide(&mut self, id: u64) {
+        if let (Some(queue), false) = (&self.guide_queue, self.guides.contains_key(&id)) {
+            self.guides.insert(id, Guide::Loading);
+            let _ = queue.send(id);
+        }
+    }
+
+    /// Loads guides for the rows on screen once scrolling settles.
+    /// Returns whether anything was requested.
+    fn fetch_guides(&mut self, height: u16) -> bool {
+        let view = self.view();
+        if view.kind != Kind::Live || self.drill.is_some() || height == 0 {
+            return false;
+        }
+        let first = view.list.offset();
+        let last = (first + usize::from(height)).min(view.visible.len());
+        let selected = view.list.selected();
+        if self.viewport.0 != first || self.viewport.1 != last {
+            self.viewport = (first, last, Instant::now());
+            return false;
+        }
+        if self.viewport.2.elapsed() < SETTLE {
+            return false;
+        }
+        let ids: Vec<u64> = selected
+            .into_iter()
+            .chain(first..last)
+            .filter_map(|row| {
+                let ids = view.items[*view.visible.get(row)?].xtream.as_ref()?;
+                ids.epg_channel_id.as_ref()?;
+                Some(ids.stream_id)
+            })
+            .collect();
+        let before = self.guides.len();
+        for id in ids {
+            self.want_guide(id);
+        }
+        self.guides.len() != before
+    }
+
+    /// The programmes from the one on air onwards.
+    fn upcoming(&self, id: u64) -> Option<&[EpgProgramme]> {
+        let Some(Guide::Ready(listings)) = self.guides.get(&id) else {
+            return None;
+        };
+        let now = unix_now();
+        let on_air = listings
+            .iter()
+            .position(|p| p.stop_timestamp.is_none_or(|stop| stop > now))
+            .unwrap_or(listings.len());
+        Some(&listings[on_air..])
+    }
+
+    fn current_programme(&self, id: u64) -> Option<String> {
+        let now = unix_now();
+        self.upcoming(id)?
+            .first()
+            .filter(|p| p.start_timestamp.is_none_or(|start| start <= now))
+            .map(|p| p.title.clone())
     }
 
     fn key(&mut self, key: KeyEvent, list_height: u16) -> Action {
@@ -395,16 +812,33 @@ impl Browser {
         match (key.code, control) {
             (KeyCode::Char('c'), true) => return Action::Exit,
             (KeyCode::Char('f'), true) => self.toggle_favorite(),
-            (KeyCode::Tab | KeyCode::BackTab, _) => self.toggle_view(),
+            (KeyCode::Tab, _) => self.switch_tab(1),
+            (KeyCode::BackTab, _) => self.switch_tab(-1),
             (KeyCode::Up, _) => self.move_selection(-1),
             (KeyCode::Down, _) => self.move_selection(1),
             (KeyCode::PageUp, _) => self.move_selection(-page),
             (KeyCode::PageDown, _) => self.move_selection(page),
             (KeyCode::Esc, _) => return self.back(),
             _ if self.searching => self.search_key(key),
-            (KeyCode::Enter, _) => return Action::Play,
+            (KeyCode::Enter, _) => return self.activate(),
             (KeyCode::Char(' '), _) => return Action::TogglePause,
+            (KeyCode::Left | KeyCode::Right, _) => {
+                let by = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    SEEK_FAR
+                } else {
+                    SEEK
+                };
+                return Action::Seek(key.code == KeyCode::Right, by);
+            }
             (KeyCode::Char('f'), _) => return Action::ToggleFullscreen,
+            (KeyCode::Char('v'), _) => self.toggle_view(),
+            (KeyCode::Char(digit @ '1'..='9'), _) => {
+                let shown = self.shown_tabs();
+                if let Some(&tab) = shown.get(usize::from(digit as u8 - b'1')) {
+                    self.active = tab;
+                    self.drill = None;
+                }
+            }
             (KeyCode::Char('/'), _) => {
                 self.searching = true;
                 self.fullscreen = false;
@@ -427,15 +861,19 @@ impl Browser {
     }
 
     /// Esc steps back one level: full screen, then search, then the query,
-    /// and finally quits.
+    /// then an opened series, and finally quits.
     fn back(&mut self) -> Action {
         if self.fullscreen {
             self.fullscreen = false;
         } else if self.searching {
             self.searching = false;
-        } else if !self.query.is_empty() {
-            self.query.clear();
-            self.filter(None);
+        } else if !self.view().query.is_empty() {
+            let favorites = &self.favorites;
+            let view = self.drill.as_mut().unwrap_or(&mut self.tabs[self.active]);
+            view.query.clear();
+            view.filter(favorites, None);
+        } else if self.drill.is_some() {
+            self.drill = None;
         } else {
             return Action::Exit;
         }
@@ -443,21 +881,29 @@ impl Browser {
     }
 
     fn search_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Enter => self.searching = false,
+        let edit = match key.code {
+            KeyCode::Enter => {
+                self.searching = false;
+                return;
+            }
             KeyCode::Backspace => {
-                self.query.pop();
-                self.filter(None);
+                self.view_mut().query.pop();
+                true
             }
             KeyCode::Char(character)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.query.push(character);
-                self.filter(None);
+                self.view_mut().query.push(character);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if edit {
+            let favorites = &self.favorites;
+            let view = self.drill.as_mut().unwrap_or(&mut self.tabs[self.active]);
+            view.filter(favorites, None);
         }
     }
 
@@ -490,23 +936,38 @@ impl Browser {
             MouseEventKind::Down(MouseButton::Left) if areas.favorites.contains(position) => {
                 self.toggle_view()
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if self
+                    .tab_hits
+                    .iter()
+                    .any(|(rect, _)| rect.contains(position)) =>
+            {
+                if let Some(&(_, tab)) = self
+                    .tab_hits
+                    .iter()
+                    .find(|(rect, _)| rect.contains(position))
+                {
+                    self.active = tab;
+                    self.drill = None;
+                }
+            }
             MouseEventKind::ScrollUp if areas.list.contains(position) => self.move_selection(-3),
             MouseEventKind::ScrollDown if areas.list.contains(position) => self.move_selection(3),
             MouseEventKind::Down(MouseButton::Left) if areas.list.contains(position) => {
-                let row = self.list.offset() + usize::from(mouse.row - areas.list.y);
-                if let Some(&channel) = self.visible.get(row) {
-                    self.list.select(Some(row));
+                let row = self.view().list.offset() + usize::from(mouse.row - areas.list.y);
+                if let Some(&entry) = self.view().visible.get(row) {
+                    self.view_mut().list.select(Some(row));
                     if (2..4).contains(&(mouse.column - areas.list.x)) {
                         self.last_click = None;
                         self.toggle_favorite();
                     } else {
                         let now = Instant::now();
-                        let previous = self.last_click.replace((channel, now));
+                        let previous = self.last_click.replace((entry, now));
                         if previous.is_some_and(|(id, time)| {
-                            id == channel && now.duration_since(time) <= Duration::from_millis(400)
+                            id == entry && now.duration_since(time) <= Duration::from_millis(400)
                         }) {
                             self.last_click = None;
-                            return Action::Play;
+                            return self.activate();
                         }
                     }
                 }
@@ -520,8 +981,13 @@ impl Browser {
         if self.fullscreen && playing.is_some() {
             return self.draw_fullscreen(frame, playing);
         }
-        let [main, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
+        let [header, main, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(2),
+        ])
+        .areas(frame.area());
+        self.draw_header(frame, header);
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(self.list_width), Constraint::Fill(1)])
                 .areas(main);
@@ -529,78 +995,36 @@ impl Browser {
         let [search, favorites] =
             Layout::horizontal([Constraint::Min(10), Constraint::Length(15)]).areas(top);
 
+        let view = self.view();
         let (query, search_block) = if self.searching {
             (
-                Line::from(vec![Span::raw(&self.query), "▏".cyan()]),
-                Block::bordered()
-                    .title(" Search ")
-                    .border_style(Style::default().fg(Color::Cyan)),
+                Line::from(vec![Span::raw(&view.query), "▏".cyan()]),
+                panel(" Search ").border_style(Style::default().fg(ACCENT)),
             )
-        } else if self.query.is_empty() {
-            (
-                Line::from("Press / to search".dim()),
-                Block::bordered().title(" Search "),
-            )
+        } else if view.query.is_empty() {
+            (Line::from("Press / to search".dim()), panel(" Search "))
         } else {
-            (
-                Line::from(self.query.as_str()),
-                Block::bordered().title(" Search "),
-            )
+            (Line::from(view.query.as_str()), panel(" Search "))
         };
         frame.render_widget(Paragraph::new(query).block(search_block), search);
-        let favorite_button = if self.favorites_only {
+        let favorite_button = if view.favorites_only {
             "★ Favorites".yellow().bold()
         } else {
             "☆ Favorites".dim()
         };
         frame.render_widget(
-            Paragraph::new(favorite_button)
-                .centered()
-                .block(Block::bordered()),
+            Paragraph::new(favorite_button).centered().block(panel("")),
             favorites,
         );
 
-        let channels = self.visible.iter().map(|&index| {
-            let channel = &self.channels[index];
-            let star = if self.favorites.contains(&channel.key) {
-                "★ ".yellow()
-            } else {
-                "☆ ".dim()
-            };
-            ListItem::new(Line::from(vec![
-                star,
-                Span::raw(&channel.name),
-                "  ".into(),
-                channel.group.as_str().dim(),
-            ]))
-        });
-        let channel_block = Block::bordered().title(format!(" Channels · {} ", self.visible.len()));
-        let list = channel_block.inner(body);
-        if self.visible.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No matching channels".dim()).block(channel_block),
-                body,
-            );
-        } else {
-            let channels = List::new(channels)
-                .block(channel_block)
-                .highlight_symbol("› ")
-                .highlight_spacing(HighlightSpacing::Always)
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                );
-            frame.render_stateful_widget(channels, body, &mut self.list);
-        }
-
-        let video = self.draw_player(frame, right, playing);
+        let list = self.draw_list(frame, body);
+        let video = self.draw_right(frame, right, playing);
         let help = self.message.as_deref().map_or_else(
             || {
                 if self.searching {
                     "Type to search · ↑↓ Select · Enter or Esc Done".dim()
                 } else {
-                    "↑↓ Select · Enter Play · Space Pause · f Full screen · / Search · < > Resize · Tab Favorites · Ctrl+F ★ · q Quit".dim()
+                    "↑↓ Select · Enter Play/Open · Space Pause · ←→ Seek · Tab Section · f Full · / Search · v Favorites · Ctrl+F ★ · q Quit".dim()
                 }
             },
             |message| message.yellow(),
@@ -615,27 +1039,131 @@ impl Browser {
         }
     }
 
-    /// Draws the player pane and returns where video frames go.
-    fn draw_player(
+    fn draw_header(&mut self, frame: &mut Frame, area: Rect) {
+        let mut spans = vec![" fftv ".black().on_cyan().bold(), " ".into()];
+        let mut x = area.x + 7;
+        self.tab_hits.clear();
+        for index in self.shown_tabs() {
+            let tab = &self.tabs[index];
+            let count = if matches!(tab.status, Status::Loading) {
+                "…".to_owned()
+            } else {
+                tab.items.len().to_string()
+            };
+            let label = format!(" {} {count} ", tab.title);
+            let width = label.chars().count() as u16;
+            self.tab_hits.push((Rect::new(x, area.y, width, 1), index));
+            x += width + 1;
+            spans.push(if index == self.active {
+                label.bold().fg(ACCENT).bg(SELECTED_BG)
+            } else {
+                label.dim()
+            });
+            spans.push(" ".into());
+        }
+        if let Some(drill) = &self.drill {
+            spans.push(format!("› {}", drill.title).bold());
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn draw_list(&mut self, frame: &mut Frame, body: Rect) -> Rect {
+        // Taken out so the rows can borrow the browser while the state is updated.
+        let mut state = std::mem::take(&mut self.view_mut().list);
+        let view = self.view();
+        let title = format!(" {} · {} ", view.title, view.visible.len());
+        let block = panel(&title);
+        let inner = block.inner(body);
+        if view.visible.is_empty() {
+            let text = if matches!(view.status, Status::Loading) {
+                "Loading…"
+            } else if view.favorites_only {
+                "No favorites here yet"
+            } else {
+                "No matching entries"
+            };
+            frame.render_widget(Paragraph::new(text.dim()).block(block), body);
+            self.view_mut().list = state;
+            return inner;
+        }
+        let rows: Vec<ListItem> = view
+            .visible
+            .iter()
+            .map(|&index| {
+                let item = &view.items[index];
+                let star = if self.favorites.contains(&item.key) {
+                    "★ ".yellow()
+                } else {
+                    "☆ ".dim()
+                };
+                let note = match item.kind {
+                    Kind::Live => item
+                        .xtream
+                        .as_ref()
+                        .and_then(|ids| self.current_programme(ids.stream_id))
+                        .map_or_else(
+                            || item.group.clone().dim(),
+                            |now| format!("▸ {now}").green(),
+                        ),
+                    _ if !item.rating.is_empty() => format!("★ {}", item.rating).yellow(),
+                    _ => item.group.clone().dim(),
+                };
+                ListItem::new(Line::from(vec![
+                    star,
+                    Span::raw(&item.name),
+                    "  ".into(),
+                    note,
+                ]))
+            })
+            .collect();
+        let list = List::new(rows)
+            .block(block)
+            .highlight_symbol("› ")
+            .highlight_spacing(HighlightSpacing::Always)
+            .highlight_style(
+                Style::default()
+                    .fg(ACCENT)
+                    .bg(SELECTED_BG)
+                    .add_modifier(Modifier::BOLD),
+            );
+        frame.render_stateful_widget(list, body, &mut state);
+        self.view_mut().list = state;
+        inner
+    }
+
+    /// Draws the player above the details of the selection, and returns
+    /// where video frames go.
+    fn draw_right(
         &self,
         frame: &mut Frame,
         area: Rect,
         playing: Option<&NowPlaying>,
     ) -> Option<Rect> {
         let Some(playing) = playing else {
-            let block = Block::bordered().title(" Player ");
-            let hint = Paragraph::new("Select a channel and press Enter".dim())
-                .centered()
-                .block(block);
-            frame.render_widget(hint, area);
+            self.draw_details(frame, area);
             return None;
         };
+        let rows = if area.height >= 22 { 11 } else { 0 };
+        let [player, details] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(rows)]).areas(area);
+        if rows > 0 {
+            self.draw_details(frame, details);
+        }
         let state = if playing.paused { "⏸" } else { "▶" };
-        let block = Block::bordered()
-            .title(format!(" {state} {} ", playing.name))
-            .border_style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let mut title = format!(" {state} {}", playing.name);
+        if let Some(programme) = &playing.programme {
+            title.push_str(&format!(" · {programme}"));
+        }
+        if playing.kind != Kind::Live && playing.started {
+            title.push_str(&format!(" · {}", clock(playing.position)));
+            if let Some(runtime) = playing.runtime {
+                title.push_str(&format!(" / {}", clock(runtime)));
+            }
+        }
+        title.push(' ');
+        let block = panel(&title).border_style(Style::default().fg(ACCENT));
+        let inner = block.inner(player);
+        frame.render_widget(block, player);
         if !playing.started {
             let [_, middle, _] = Layout::vertical([
                 Constraint::Fill(1),
@@ -648,20 +1176,133 @@ impl Browser {
         Some(inner)
     }
 
+    fn draw_details(&self, frame: &mut Frame, area: Rect) {
+        let block = panel(" Details ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let Some(item) = self.view().selected() else {
+            let hint = if self.drill.is_some() {
+                "Loading episodes…"
+            } else {
+                "Nothing selected"
+            };
+            frame.render_widget(Paragraph::new(hint.dim()).centered(), inner);
+            return;
+        };
+        let mut lines = vec![Line::from(item.name.as_str().bold())];
+        let mut facts = Vec::new();
+        if !item.rating.is_empty() {
+            facts.push(format!("★ {}", item.rating).yellow());
+        }
+        for part in [&item.meta, &item.group] {
+            if !part.is_empty() {
+                facts.push(part.as_str().dim());
+            }
+        }
+        let mut line = Vec::new();
+        for fact in facts {
+            if !line.is_empty() {
+                line.push("  ·  ".dim());
+            }
+            line.push(fact);
+        }
+        lines.push(Line::from(line));
+        lines.push(Line::default());
+        match item.kind {
+            Kind::Live => self.guide_lines(item, inner.width, &mut lines),
+            Kind::Series if self.client.is_some() => {
+                lines.push("Press Enter to browse episodes".cyan().into());
+                lines.push(Line::default());
+            }
+            _ => {}
+        }
+        if !item.plot.is_empty() {
+            lines.push(Line::from(item.plot.as_str()));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    }
+
+    fn guide_lines<'a>(&'a self, item: &'a Channel, width: u16, lines: &mut Vec<Line<'a>>) {
+        let Some(ids) = item
+            .xtream
+            .as_ref()
+            .filter(|ids| ids.epg_channel_id.is_some())
+        else {
+            if self.client.is_some() {
+                lines.push("No programme guide for this channel".dim().into());
+            }
+            return;
+        };
+        let Some(programmes) = self.upcoming(ids.stream_id) else {
+            lines.push("Loading guide…".dim().into());
+            return;
+        };
+        if programmes.is_empty() {
+            lines.push("No programme guide for this channel".dim().into());
+            return;
+        }
+        let now = unix_now();
+        for (index, programme) in programmes.iter().take(6).enumerate() {
+            let on_air = index == 0 && programme.start_timestamp.is_none_or(|s| s <= now);
+            let time = programme
+                .start
+                .as_deref()
+                .and_then(|s| s.get(11..16))
+                .unwrap_or("--:--");
+            let (marker, style) = if on_air {
+                (
+                    "▶ ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("  ", Style::default())
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, style),
+                time.dim(),
+                "  ".into(),
+                Span::styled(programme.title.as_str(), style),
+            ]));
+            if let (true, Some(start), Some(stop)) =
+                (on_air, programme.start_timestamp, programme.stop_timestamp)
+            {
+                let fraction = (now - start) as f64 / (stop - start).max(1) as f64;
+                let left = (stop - now).max(0) / 60;
+                lines.push(Line::from(vec![
+                    "    ".into(),
+                    bar(usize::from(width).saturating_sub(16).clamp(8, 40), fraction),
+                    format!("  {left} min left").dim(),
+                ]));
+            }
+        }
+        lines.push(Line::default());
+    }
+
     fn draw_fullscreen(&self, frame: &mut Frame, playing: Option<&NowPlaying>) -> HitAreas {
         let [video, status] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
         let line = match playing {
-            Some(playing) if playing.paused => {
-                format!(
-                    "⏸ {} · Space Resume · f or Esc Exit full screen",
-                    playing.name
-                )
+            Some(playing) => {
+                let (state, verb) = if playing.paused {
+                    ("⏸", "Resume")
+                } else {
+                    ("▶", "Pause")
+                };
+                let mut line = format!("{state} {}", playing.name);
+                if let Some(programme) = &playing.programme {
+                    line.push_str(&format!(" · {programme}"));
+                }
+                if playing.kind != Kind::Live {
+                    line.push_str(&format!(" · {}", clock(playing.position)));
+                    if let Some(runtime) = playing.runtime {
+                        line.push_str(&format!(" / {}", clock(runtime)));
+                    }
+                    line.push_str(" · ←→ Seek");
+                }
+                format!("{line} · Space {verb} · f or Esc Exit full screen")
             }
-            Some(playing) => format!(
-                "▶ {} · Space Pause · f or Esc Exit full screen",
-                playing.name
-            ),
             None => String::new(),
         };
         frame.render_widget(Paragraph::new(line.dim()), status);
@@ -670,6 +1311,35 @@ impl Browser {
             ..HitAreas::default()
         }
     }
+}
+
+fn panel(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(title)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn clock(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match secs / 3600 {
+        0 => format!("{}:{:02}", secs / 60, secs % 60),
+        hours => format!("{hours}:{:02}:{:02}", secs / 60 % 60, secs % 60),
+    }
+}
+
+fn bar(width: usize, fraction: f64) -> Span<'static> {
+    let filled = ((width as f64 * fraction.clamp(0.0, 1.0)).round() as usize).min(width);
+    Span::styled(
+        format!("{}{}", "━".repeat(filled), "─".repeat(width - filled)),
+        Style::default().fg(Color::Green),
+    )
 }
 
 #[cfg(test)]
@@ -685,7 +1355,7 @@ mod tests {
         )?;
         let channels = fftv::catalog::load_m3u(&playlist.to_string_lossy())?;
         let favorites = Favorites::open(Some(directory.path().join("favorites.json")))?;
-        Ok(Browser::new(channels, favorites))
+        Ok(Browser::new(channels, None, favorites, mpsc::channel().0))
     }
 
     fn press(browser: &mut Browser, code: KeyCode) -> Action {
@@ -695,8 +1365,12 @@ mod tests {
     fn playing(paused: bool) -> NowPlaying {
         NowPlaying {
             name: "First".into(),
+            kind: Kind::Live,
             started: true,
             paused,
+            position: Duration::ZERO,
+            runtime: None,
+            programme: None,
         }
     }
 
@@ -722,7 +1396,7 @@ mod tests {
         assert_eq!(browser.selected().unwrap().name, "Second");
         browser.mouse(event(left, areas.list.x + 2, areas.list.y), areas);
         browser.mouse(event(left, areas.favorites.x, areas.favorites.y), areas);
-        assert_eq!(browser.visible.len(), 1);
+        assert_eq!(browser.view().visible.len(), 1);
         assert_eq!(browser.selected().unwrap().name, "First");
 
         let channel = event(left, areas.list.x + 5, areas.list.y);
@@ -782,7 +1456,7 @@ mod tests {
     fn reopens_on_the_remembered_channel() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut browser = browser(&directory)?;
-        let second = browser.channels[1].key.clone();
+        let second = browser.view().items[1].key.clone();
         browser.select_key(&second);
         assert_eq!(browser.selected().unwrap().name, "Second");
         browser.select_key("gone");
@@ -800,7 +1474,7 @@ mod tests {
             Action::ToggleFullscreen
         );
         assert_eq!(press(&mut browser, KeyCode::Enter), Action::Play);
-        assert!(browser.query.is_empty());
+        assert!(browser.view().query.is_empty());
 
         press(&mut browser, KeyCode::Char('/'));
         for character in "sec f".chars() {
@@ -809,7 +1483,7 @@ mod tests {
                 Action::Continue
             );
         }
-        assert_eq!(browser.query, "sec f");
+        assert_eq!(browser.view().query, "sec f");
         assert_eq!(press(&mut browser, KeyCode::Enter), Action::Continue);
         assert!(!browser.searching);
         assert_eq!(press(&mut browser, KeyCode::Char('q')), Action::Exit);
@@ -828,9 +1502,9 @@ mod tests {
         assert!(!browser.fullscreen && browser.searching);
         assert_eq!(press(&mut browser, KeyCode::Esc), Action::Continue);
         assert!(!browser.searching);
-        assert_eq!(browser.query, "s");
+        assert_eq!(browser.view().query, "s");
         assert_eq!(press(&mut browser, KeyCode::Esc), Action::Continue);
-        assert!(browser.query.is_empty());
+        assert!(browser.view().query.is_empty());
         assert_eq!(press(&mut browser, KeyCode::Esc), Action::Exit);
         Ok(())
     }
@@ -855,6 +1529,30 @@ mod tests {
         terminal.draw(|frame| areas = browser.draw(frame, Some(&now)))?;
         assert_eq!(areas.video, Some(Rect::new(0, 0, 100, 29)));
         assert_eq!(areas.list, Rect::default());
+        Ok(())
+    }
+
+    #[test]
+    fn playlists_get_a_tab_for_each_kind_they_contain() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let playlist = directory.path().join("mixed.m3u");
+        std::fs::write(
+            &playlist,
+            "#EXTM3U\n#EXTINF:-1,Live\nhttps://e.test/live/u/p/1.ts\n\
+             #EXTINF:-1,Film\nhttps://e.test/movie/u/p/2.mp4\n\
+             #EXTINF:-1,Ep\nhttps://e.test/series/u/p/3.mkv\n",
+        )?;
+        let channels = fftv::catalog::load_m3u(&playlist.to_string_lossy())?;
+        let favorites = Favorites::open(Some(directory.path().join("favorites.json")))?;
+        let mut browser = Browser::new(channels, None, favorites, mpsc::channel().0);
+        let titles: Vec<_> = browser.tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(titles, ["Live", "Movies", "Series"]);
+        press(&mut browser, KeyCode::Tab);
+        assert_eq!(browser.selected().unwrap().name, "Film");
+        press(&mut browser, KeyCode::Tab);
+        assert_eq!(browser.selected().unwrap().name, "Ep");
+        // Without a provider there is nothing to open, so episodes play directly.
+        assert_eq!(press(&mut browser, KeyCode::Enter), Action::Play);
         Ok(())
     }
 }

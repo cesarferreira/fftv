@@ -1,6 +1,7 @@
 mod browser;
 mod favorites;
 mod memory;
+mod view;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -29,7 +30,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Source {
-    /// Load an Xtream-compatible live channel list
+    /// Load live channels, movies and series from an Xtream-compatible provider
     Xtream {
         /// Provider base URL, including its port if supplied
         server: String,
@@ -61,7 +62,7 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "fftv requires an interactive terminal"
     );
-    let channels = match cli.source {
+    let (channels, client) = match cli.source {
         Source::Xtream {
             server,
             username,
@@ -84,13 +85,13 @@ fn main() -> Result<()> {
                 StreamFormat::M3u8 => "m3u8",
             };
             eprintln!("Loading channels…");
-            let client = XtreamClient::new(&server, &username, &password)?;
-            catalog::load_xtream(&client, extension)?
+            let client = Arc::new(XtreamClient::new(&server, &username, &password)?);
+            (catalog::load_xtream(&client, extension)?, Some(client))
         }
         Source::M3u { input } => {
             forget_credentials();
             eprintln!("Loading channels…");
-            catalog::load_m3u(&input)?
+            (catalog::load_m3u(&input)?, None)
         }
     };
     let favorites = favorites::Favorites::open(cli.favorites_file)?;
@@ -107,7 +108,7 @@ fn main() -> Result<()> {
         start: std::time::Duration::ZERO,
     };
     let memory = memory::Memory::beside(favorites.path());
-    browser::browse(channels, favorites, &memory, options, &interrupted)
+    browser::browse(channels, client, favorites, &memory, options, &interrupted)
 }
 
 /// Removes provider credentials from the environment so the FFmpeg processes
