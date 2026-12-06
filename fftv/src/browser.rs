@@ -2,6 +2,7 @@ use crate::favorites::Favorites;
 use crate::guides::{Guides, unix_now};
 use crate::memory::Memory;
 use crate::playback::{NowPlaying, Playback, Target};
+use crate::posters::Posters;
 use crate::view::{Status, View};
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -24,6 +25,7 @@ use ratatui::widgets::{
     Block, BorderType, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame, Terminal};
+use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,8 @@ pub(crate) enum Msg {
     Episodes(String, Result<Vec<Channel>>),
     /// A guide, or `None` when it could not be fetched.
     Guide(u64, Option<Vec<EpgProgramme>>),
+    /// A decoded poster, or `None` when it could not be fetched.
+    Poster(String, Option<Vec<u8>>),
 }
 
 pub fn browse(
@@ -54,11 +58,12 @@ pub fn browse(
     favorites: Favorites,
     memory: &Memory,
     options: Options,
+    posters: bool,
     interrupted: &AtomicBool,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut browser = Browser::new(channels, client, favorites, tx);
-    browser.start_loading();
+    browser.start_loading(posters);
     if let Some(key) = memory.last_channel.load()
         && !browser.select_key(&key)
     {
@@ -75,6 +80,8 @@ pub fn browse(
     // Where the current frame is drawn; `None` forces the next draw.
     let mut placed: Option<Rect> = None;
     let mut queued: Option<Action> = None;
+    let poster_id = image_id.wrapping_add(1);
+    let mut poster_placed: Option<(Rect, String)> = None;
 
     while !interrupted.load(Ordering::Relaxed) {
         while let Ok(msg) = rx.try_recv() {
@@ -82,6 +89,7 @@ pub fn browse(
             dirty = true;
         }
         dirty |= browser.fetch_guides(areas.list.height);
+        browser.fetch_poster();
         // The clock and progress bar move without any input.
         if playback
             .as_ref()
@@ -98,6 +106,18 @@ pub fn browse(
                 .terminal
                 .draw(|frame| areas = browser.draw(frame, state.as_ref()))?;
             dirty = false;
+            let poster = browser
+                .poster_shown()
+                .map(|(rect, url)| (rect, url.to_owned()));
+            if poster != poster_placed {
+                ffkitty::clear_image(session.backend(), poster_id)?;
+                if let Some((rect, url)) = &poster
+                    && let Some(png) = browser.posters.png(url)
+                {
+                    ffkitty::draw_image(session.backend(), poster_id, cells(*rect), png)?;
+                }
+                poster_placed = poster;
+            }
         }
 
         let mut wait = IDLE;
@@ -172,6 +192,7 @@ pub fn browse(
                 Event::Resize(..) => {
                     // Resizing clears the screen, which removes the image.
                     placed = None;
+                    poster_placed = None;
                     Action::Continue
                 }
                 _ => continue,
@@ -254,6 +275,7 @@ pub fn browse(
         let _ = memory.last_channel.save(&channel.key);
     }
     ffkitty::clear_image(session.backend(), image_id)?;
+    ffkitty::clear_image(session.backend(), poster_id)?;
     Ok(())
 }
 
@@ -360,6 +382,11 @@ struct Browser {
     client: Option<Arc<XtreamClient>>,
     tx: Sender<Msg>,
     guides: Guides,
+    posters: Posters,
+    /// The poster URL last selected and since when, to wait for scrolling to stop.
+    poster_wanted: Option<(String, Instant)>,
+    /// Where the selected poster is drawn this frame.
+    poster_at: Cell<Option<Rect>>,
     /// A remembered entry in a section that was still loading at startup.
     pending_key: Option<String>,
     /// Whether the user has moved or clicked, so a late load must not jump away.
@@ -420,6 +447,9 @@ impl Browser {
             client,
             tx,
             guides: Guides::disabled(),
+            posters: Posters::disabled(),
+            poster_wanted: None,
+            poster_at: Cell::new(None),
             pending_key: None,
             interacted: false,
             viewport: (0, 0, Instant::now()),
@@ -448,7 +478,7 @@ impl Browser {
 
     /// Starts everything that loads in the background: the provider's movies
     /// and series, and the pool that fetches programme guides.
-    fn start_loading(&mut self) {
+    fn start_loading(&mut self, posters: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -463,6 +493,9 @@ impl Browser {
             });
         }
         self.guides = Guides::start(&client, &self.tx);
+        if posters {
+            self.posters = Posters::start(&self.tx);
+        }
     }
 
     fn receive(&mut self, msg: Msg) {
@@ -512,6 +545,7 @@ impl Browser {
                 }
             }
             Msg::Guide(id, listings) => self.guides.receive(id, listings),
+            Msg::Poster(url, png) => self.posters.receive(&url, png),
         }
     }
 
@@ -657,6 +691,34 @@ impl Browser {
             self.guides.want(id);
         }
         self.guides.len() != before
+    }
+
+    /// Fetches the selected entry's poster once the selection holds still.
+    fn fetch_poster(&mut self) {
+        let Some(url) = self
+            .view()
+            .selected()
+            .map(|item| item.poster.clone())
+            .filter(|url| !url.is_empty())
+        else {
+            self.poster_wanted = None;
+            return;
+        };
+        match &self.poster_wanted {
+            Some((wanted, since)) if *wanted == url => {
+                if since.elapsed() >= SETTLE {
+                    self.posters.want(&url);
+                }
+            }
+            _ => self.poster_wanted = Some((url, Instant::now())),
+        }
+    }
+
+    /// Where the selected entry's poster is drawn, and its URL, once decoded.
+    fn poster_shown(&self) -> Option<(Rect, &str)> {
+        let url = self.view().selected()?.poster.as_str();
+        self.posters.png(url)?;
+        Some((self.poster_at.get()?, url))
     }
 
     fn key(&mut self, key: KeyEvent, list_height: u16) -> Action {
@@ -827,6 +889,7 @@ impl Browser {
     }
 
     fn draw(&mut self, frame: &mut Frame, playing: Option<&NowPlaying>) -> HitAreas {
+        self.poster_at.set(None);
         if self.fullscreen && playing.is_some() {
             return self.draw_fullscreen(frame, playing);
         }
@@ -1052,6 +1115,25 @@ impl Browser {
             frame.render_widget(Paragraph::new(hint.dim()).centered(), inner);
             return;
         };
+        // The poster sits at the top left, and the text follows its real width.
+        let mut text = inner;
+        if let Some(png) = self.posters.png(&item.poster)
+            && inner.height >= 8
+            && inner.width >= 40
+        {
+            let room = Area {
+                x: inner.x,
+                y: inner.y,
+                width: (inner.width / 3).min(26),
+                height: inner.height,
+            };
+            if let Some(shown) = ffkitty::image_cells(png, room) {
+                self.poster_at
+                    .set(Some(Rect::new(shown.x, shown.y, shown.width, shown.height)));
+                let taken = shown.width + 2;
+                text = Rect::new(inner.x + taken, inner.y, inner.width - taken, inner.height);
+            }
+        }
         let mut lines = vec![Line::from(item.name.as_str().bold())];
         let mut facts = Vec::new();
         if !item.rating.is_empty() {
@@ -1072,7 +1154,7 @@ impl Browser {
         lines.push(Line::from(line));
         lines.push(Line::default());
         match item.kind {
-            Kind::Live => self.guide_lines(item, inner.width, &mut lines),
+            Kind::Live => self.guide_lines(item, text.width, &mut lines),
             Kind::Series if self.client.is_some() => {
                 lines.push("Press Enter to browse episodes".cyan().into());
                 lines.push(Line::default());
@@ -1082,7 +1164,7 @@ impl Browser {
         if !item.plot.is_empty() {
             lines.push(Line::from(item.plot.as_str()));
         }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text);
     }
 
     fn guide_lines<'a>(&'a self, item: &'a Channel, width: u16, lines: &mut Vec<Line<'a>>) {

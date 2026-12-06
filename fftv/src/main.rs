@@ -3,6 +3,7 @@ mod favorites;
 mod guides;
 mod memory;
 mod playback;
+mod posters;
 mod view;
 
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,10 @@ struct Cli {
     /// Play without audio
     #[arg(long, global = true)]
     mute: bool,
+
+    /// Do not fetch poster images, which come from third-party image hosts
+    #[arg(long, global = true, env = "FFTV_NO_POSTERS")]
+    no_posters: bool,
 }
 
 #[derive(Subcommand)]
@@ -111,7 +116,15 @@ fn main() -> Result<()> {
     };
     let memory = memory::Memory::beside(favorites.path());
     let _quiet = QuietStderr::new();
-    browser::browse(channels, client, favorites, &memory, options, &interrupted)
+    browser::browse(
+        channels,
+        client,
+        favorites,
+        &memory,
+        options,
+        !cli.no_posters,
+        &interrupted,
+    )
 }
 
 /// Keeps libraries that print to stderr, such as ALSA, from drawing over the

@@ -75,6 +75,10 @@ Tabs across the top switch between **Live**, **Movies** and **Series**. A tab ap
 
 Live channels show what is on air in the list, and the details panel shows the programme guide with a progress bar. Guides load for the rows on screen, only for channels the provider gives a guide ID. Movies and series show their rating, genre and plot. Press Enter on a series to list its episodes by season; finishing an episode starts the next one.
 
+Movies, series and episodes show their poster beside the details when the provider supplies one. `ffmpeg` fetches and decodes it, so nothing extra is installed. Posters come from the provider's image host, often a third party such as TMDB, so `--no-posters` (or `FFTV_NO_POSTERS=1`) turns them off and nothing is requested. Only `http` and `https` addresses are fetched.
+
+If no audio device is available, `fftv` plays without sound and says so instead of failing. `--mute` skips the notice. Messages from system audio libraries are kept off the screen while `fftv` runs.
+
 The list sits on the left and the player and details on the right. Drag the border between them, or press `<` and `>`, to resize. `fftv` remembers the width.
 
 | Key | Action |

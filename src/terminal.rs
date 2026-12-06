@@ -92,6 +92,19 @@ impl Window {
     }
 }
 
+/// The cells a PNG covers when scaled to fit `area`, anchored at its
+/// top-left corner instead of centered. `None` if `png` is not a PNG.
+pub fn image_cells(png: &[u8], area: Area) -> Option<Area> {
+    let (width, height) = png_size(png).ok()?;
+    let fitted = Window::current().fit(area, width, height);
+    Some(Area {
+        x: area.x,
+        y: area.y,
+        width: fitted.width,
+        height: fitted.height,
+    })
+}
+
 /// Draws a PNG frame scaled to fit `area`, replacing any earlier image with
 /// the same `image_id`. The escape sequence is written in one call so it is
 /// never interleaved with other output.
