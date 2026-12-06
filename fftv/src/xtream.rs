@@ -54,6 +54,14 @@ impl XtreamClient {
         })
     }
 
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
     /// Fetch the provider's short guide for a live stream.
     ///
     /// Pass `None` for the provider's default limit. An empty guide returns
