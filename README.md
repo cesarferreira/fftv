@@ -71,6 +71,27 @@ In the public example, search for `Canal Universidad` to try a live channel.
 
 For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers. `fftv` also remembers the selected channel and the list width, and opens with them next time.
 
+### Saved streams
+
+Keep your sources in `~/.config/fftv/streams.yaml` (`$XDG_CONFIG_HOME/fftv/` if set; the platform's config directory elsewhere) and open one by name with `fftv home`.
+
+```yaml
+streams:
+  home:
+    type: xtream
+    server: http://provider.example:8080
+    username: YOUR_USERNAME
+    password: YOUR_PASSWORD   # optional: leave out to be prompted
+    format: ts                # optional: ts (default) or m3u8
+  news:
+    type: m3u
+    url: https://example.com/news.m3u
+```
+
+`fftv add` asks for the fields and saves the stream for you. It rewrites the file, so comments in it are lost.
+
+The file holds passwords in plain text, so run `chmod 600` on it; `fftv` warns if others can read it. `--config FILE` uses a different file. The names `xtream`, `m3u` and `add` are taken by the commands above.
+
 Tabs across the top switch between **Live**, **Movies** and **Series**. A tab appears only when the source has that section, so a provider without movies or series simply shows Live. Xtream providers load Movies and Series in the background. M3U playlists get the same tabs: entries whose URL starts with `/movie/` or `/series/` go under Movies and Series.
 
 Live channels show what is on air in the list, and the details panel shows the programme guide with a progress bar. Guides load for the rows on screen, only for channels the provider gives a guide ID. Movies and series show their rating, genre and plot. Press Enter on a series to list its episodes by season; finishing an episode starts the next one.

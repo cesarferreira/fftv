@@ -25,6 +25,7 @@ tempfile = "3"
 ureq = "3"
 url = "2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+serde_yaml_ng = "0.10.0"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["stdio"] }

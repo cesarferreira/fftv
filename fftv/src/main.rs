@@ -1,4 +1,5 @@
 mod browser;
+mod config;
 mod favorites;
 mod guides;
 mod memory;
@@ -6,7 +7,7 @@ mod playback;
 mod posters;
 mod view;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use ffkitty::{Options, Window};
 use fftv::catalog;
@@ -29,6 +30,10 @@ struct Cli {
     /// Play without audio
     #[arg(long, global = true)]
     mute: bool,
+
+    /// Use an alternate streams file (default: the config directory's streams.yaml)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
     /// Do not fetch poster images, which come from third-party image hosts
     #[arg(long, global = true, env = "FFTV_NO_POSTERS")]
@@ -55,6 +60,11 @@ enum Source {
         /// Path or HTTP(S) URL of the channel playlist
         input: String,
     },
+    /// Prompt for a stream and save it to streams.yaml
+    Add,
+    /// Open a stream saved in streams.yaml
+    #[command(external_subcommand)]
+    Saved(Vec<String>),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -69,36 +79,70 @@ fn main() -> Result<()> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "fftv requires an interactive terminal"
     );
-    let (channels, client) = match cli.source {
+    let source = match cli.source {
+        Source::Add => {
+            config::add(cli.config)?;
+            return Ok(());
+        }
         Source::Xtream {
             server,
             username,
             format,
-        } => {
-            let password = match std::env::var("FFTV_PASSWORD") {
-                Ok(password) => password,
-                Err(std::env::VarError::NotPresent) => {
-                    rpassword::prompt_password("Provider password: ")?
+        } => config::Stream::Xtream {
+            server,
+            username,
+            password: None,
+            format: Some(
+                match format {
+                    StreamFormat::Ts => "ts",
+                    StreamFormat::M3u8 => "m3u8",
                 }
-                Err(error) => return Err(error).context("invalid FFTV_PASSWORD"),
+                .into(),
+            ),
+        },
+        Source::M3u { input } => config::Stream::M3u { url: input },
+        Source::Saved(args) => {
+            let [name] = args.as_slice() else {
+                bail!("expected one stream name, got: {}", args.join(" "));
+            };
+            config::load(cli.config, name)?
+        }
+    };
+    let (channels, client) = match source {
+        config::Stream::Xtream {
+            server,
+            username,
+            password,
+            format,
+        } => {
+            let password = match password {
+                Some(password) => password,
+                None => match std::env::var("FFTV_PASSWORD") {
+                    Ok(password) => password,
+                    Err(std::env::VarError::NotPresent) => {
+                        rpassword::prompt_password("Provider password: ")?
+                    }
+                    Err(error) => return Err(error).context("invalid FFTV_PASSWORD"),
+                },
             };
             forget_credentials();
             ensure!(
                 !username.is_empty() && !password.is_empty(),
                 "a username and password are required"
             );
-            let extension = match format {
-                StreamFormat::Ts => "ts",
-                StreamFormat::M3u8 => "m3u8",
+            let extension = match format.as_deref() {
+                None | Some("ts") => "ts",
+                Some("m3u8") => "m3u8",
+                Some(other) => bail!("unknown format '{other}'; use ts or m3u8"),
             };
             eprintln!("Loading channels…");
             let client = Arc::new(XtreamClient::new(&server, &username, &password)?);
             (catalog::load_xtream(&client, extension)?, Some(client))
         }
-        Source::M3u { input } => {
+        config::Stream::M3u { url } => {
             forget_credentials();
             eprintln!("Loading channels…");
-            (catalog::load_m3u(&input)?, None)
+            (catalog::load_m3u(&url)?, None)
         }
     };
     let favorites = favorites::Favorites::open(cli.favorites_file)?;
