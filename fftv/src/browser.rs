@@ -193,10 +193,35 @@ pub fn browse(
                 ffkitty::clear_image(session.backend(), image_id)?;
                 placed = None;
                 browser.message = None;
-                match Playback::start(target, Duration::ZERO, options, browser.fullscreen) {
-                    Ok(started) => playback = Some(started),
-                    Err(error) => browser.message = Some(format!("{error:#}")),
-                }
+                let first =
+                    Playback::start(target.clone(), Duration::ZERO, options, browser.fullscreen);
+                playback = match first {
+                    Ok(started) => Some(started),
+                    // Most often there is no audio device: play without sound.
+                    Err(error) if !options.mute => {
+                        let silent = Options {
+                            mute: true,
+                            ..options
+                        };
+                        match Playback::start(target, Duration::ZERO, silent, browser.fullscreen) {
+                            Ok(started) => {
+                                browser.message = Some(
+                                    "No audio output; playing without sound (--mute hides this)"
+                                        .into(),
+                                );
+                                Some(started)
+                            }
+                            Err(_) => {
+                                browser.message = Some(format!("{error:#}"));
+                                None
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        browser.message = Some(format!("{error:#}"));
+                        None
+                    }
+                };
             }
             Action::TogglePause => {
                 if let Some(playing) = &mut playback {
@@ -205,7 +230,7 @@ pub fn browse(
             }
             Action::Seek(forward, by) => {
                 if let Some(playing) = playback.take() {
-                    playback = playing.seek(forward, by, options, &mut browser.message);
+                    playback = playing.seek(forward, by, &mut browser.message);
                     placed = None;
                 }
             }
@@ -263,6 +288,8 @@ impl Target {
 struct Playback {
     player: Player,
     target: Target,
+    /// The options playback actually started with, e.g. muted after a fallback.
+    options: Options,
     name: String,
     kind: Kind,
     started: bool,
@@ -290,6 +317,7 @@ impl Playback {
             name: target.name.clone(),
             kind: target.kind,
             target,
+            options,
             started: false,
             fullscreen,
             offset,
@@ -315,13 +343,7 @@ impl Playback {
     }
 
     /// Restarts playback `by` earlier or later. Live streams cannot seek.
-    fn seek(
-        self,
-        forward: bool,
-        by: Duration,
-        options: Options,
-        message: &mut Option<String>,
-    ) -> Option<Self> {
+    fn seek(self, forward: bool, by: Duration, message: &mut Option<String>) -> Option<Self> {
         if self.kind == Kind::Live || !self.started {
             return Some(self);
         }
@@ -334,7 +356,7 @@ impl Playback {
         if let Some(runtime) = self.target.runtime {
             to = to.min(runtime.saturating_sub(Duration::from_secs(5)));
         }
-        let (target, fullscreen) = (self.target.clone(), self.fullscreen);
+        let (target, fullscreen, options) = (self.target.clone(), self.fullscreen, self.options);
         drop(self);
         match Playback::start(target, to, options, fullscreen) {
             Ok(playback) => Some(playback),

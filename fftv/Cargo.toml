@@ -24,3 +24,6 @@ sha2 = "0.10"
 tempfile = "3"
 ureq = "3"
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["stdio"] }

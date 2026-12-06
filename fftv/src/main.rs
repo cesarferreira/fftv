@@ -108,7 +108,45 @@ fn main() -> Result<()> {
         start: std::time::Duration::ZERO,
     };
     let memory = memory::Memory::beside(favorites.path());
+    let _quiet = QuietStderr::new();
     browser::browse(channels, client, favorites, &memory, options, &interrupted)
+}
+
+/// Keeps libraries that print to stderr, such as ALSA, from drawing over the
+/// interface. Real errors are returned, not printed, and stderr comes back
+/// when this is dropped.
+struct QuietStderr {
+    #[cfg(unix)]
+    saved: Option<rustix::fd::OwnedFd>,
+}
+
+impl QuietStderr {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            let saved = rustix::io::dup(rustix::stdio::stderr()).ok();
+            let silenced = std::fs::File::options()
+                .write(true)
+                .open("/dev/null")
+                .ok()
+                .and_then(|null| rustix::stdio::dup2_stderr(&null).ok());
+            // Without a saved copy there is no way back, so leave stderr alone.
+            Self {
+                saved: saved.filter(|_| silenced.is_some()),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+impl Drop for QuietStderr {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = &self.saved {
+            let _ = rustix::stdio::dup2_stderr(saved);
+        }
+    }
 }
 
 /// Removes provider credentials from the environment so the FFmpeg processes
