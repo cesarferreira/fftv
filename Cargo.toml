@@ -19,6 +19,10 @@ license = "MIT"
 authors = ["Cesar Ferreira"]
 repository = "https://github.com/cesarferreira/fftv"
 
+[lib]
+name = "ffkitty"
+path = "src/lib.rs"
+
 [[bin]]
 name = "ffkitty"
 path = "src/main.rs"
@@ -28,7 +32,7 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18.2"
-crossterm = { version = "0.29", default-features = false }
+crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 
 [profile.release]

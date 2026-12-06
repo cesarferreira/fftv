@@ -1,125 +1,140 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crossterm::terminal::{self, WindowSize};
-use std::io::{self, BufWriter, StdoutLock, Write};
+use std::io::{self, Write};
 
-pub struct Viewport(WindowSize);
+/// A rectangle of terminal cells, zero-based like ratatui's `Rect`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
 
-impl Viewport {
+/// The terminal's size in cells and pixels.
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub columns: u16,
+    pub rows: u16,
+    cell_width: f64,
+    cell_height: f64,
+}
+
+impl Window {
     pub fn current() -> Self {
         let size = terminal::window_size()
             .ok()
-            .filter(|size| size.rows > 0 && size.columns > 0);
-        Self(size.unwrap_or_else(|| {
-            let (columns, rows) = terminal::size()
-                .ok()
-                .filter(|&(columns, rows)| columns > 0 && rows > 0)
-                .unwrap_or((80, 24));
-            WindowSize {
-                rows,
-                columns,
-                width: 0,
-                height: 0,
+            .filter(|size| size.rows > 0 && size.columns > 0)
+            .unwrap_or_else(|| {
+                let (columns, rows) = terminal::size()
+                    .ok()
+                    .filter(|&(columns, rows)| columns > 0 && rows > 0)
+                    .unwrap_or((80, 24));
+                WindowSize {
+                    rows,
+                    columns,
+                    width: 0,
+                    height: 0,
+                }
+            });
+        let per_cell = |pixels: u16, cells: u16, fallback: f64| {
+            if pixels == 0 {
+                fallback
+            } else {
+                f64::from(pixels) / f64::from(cells)
             }
-        }))
+        };
+        Self {
+            columns: size.columns,
+            rows: size.rows,
+            cell_width: per_cell(size.width, size.columns, 8.0),
+            cell_height: per_cell(size.height, size.rows, 16.0),
+        }
     }
 
+    /// The whole window as an [`Area`].
+    pub fn area(&self) -> Area {
+        Area {
+            x: 0,
+            y: 0,
+            width: self.columns,
+            height: self.rows,
+        }
+    }
+
+    /// The window's pixel size, capped, which is the most worth decoding.
     pub fn decode_size(&self, max_width: u16, max_height: u16) -> (u16, u16) {
-        let size = &self.0;
-        let width = if size.width == 0 {
-            size.columns.saturating_mul(8)
-        } else {
-            size.width
-        };
-        let height = if size.height == 0 {
-            size.rows.saturating_mul(16)
-        } else {
-            size.height
-        };
-        (width.min(max_width), height.min(max_height))
+        let width = (f64::from(self.columns) * self.cell_width) as u16;
+        let height = (f64::from(self.rows) * self.cell_height) as u16;
+        (width.clamp(1, max_width), height.clamp(1, max_height))
     }
 
-    fn fit(&self, width: u32, height: u32) -> Placement {
-        let size = &self.0;
-        let (pixel_width, pixel_height) = self.decode_size(u16::MAX, u16::MAX);
-        let (cols, rows) = (f64::from(size.columns), f64::from(size.rows));
+    /// Where an image of `width`×`height` pixels sits when scaled to fit
+    /// `area` and centered in it.
+    fn fit(&self, area: Area, width: u32, height: u32) -> Area {
         let (w, h) = (f64::from(width), f64::from(height));
-        let (pw, ph) = (f64::from(pixel_width), f64::from(pixel_height));
-        let scale = (pw / w).min(ph / h);
-        let columns = (w * scale * cols / pw).round().clamp(1.0, cols) as u16;
-        let rows = (h * scale * rows / ph).round().clamp(1.0, rows) as u16;
-        Placement {
-            column: (size.columns - columns) / 2 + 1,
-            row: (size.rows - rows) / 2 + 1,
-            columns,
-            rows,
+        let area_width = f64::from(area.width) * self.cell_width;
+        let area_height = f64::from(area.height) * self.cell_height;
+        let scale = (area_width / w).min(area_height / h);
+        let columns = (w * scale / self.cell_width)
+            .round()
+            .clamp(1.0, f64::from(area.width.max(1))) as u16;
+        let rows = (h * scale / self.cell_height)
+            .round()
+            .clamp(1.0, f64::from(area.height.max(1))) as u16;
+        Area {
+            x: area.x + (area.width.saturating_sub(columns)) / 2,
+            y: area.y + (area.height.saturating_sub(rows)) / 2,
+            width: columns,
+            height: rows,
         }
     }
 }
 
-struct Placement {
-    column: u16,
-    row: u16,
-    columns: u16,
-    rows: u16,
-}
-
-pub struct Screen {
-    output: BufWriter<StdoutLock<'static>>,
-    image_id: u32,
-}
-
-impl Screen {
-    pub fn open() -> io::Result<Self> {
-        let mut screen = Self {
-            output: BufWriter::with_capacity(64 * 1024, io::stdout().lock()),
-            image_id: std::process::id().max(1),
-        };
-        screen.output.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J")?;
-        screen.output.flush()?;
-        Ok(screen)
-    }
-
-    pub fn frame(&mut self, png: &[u8]) -> io::Result<()> {
-        if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid PNG video frame",
-            ));
-        }
-        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
-        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
-        if width == 0 || height == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty PNG video frame",
-            ));
-        }
-
-        let placement = Viewport::current().fit(width, height);
-        write_frame(&mut self.output, self.image_id, &placement, png)?;
-        self.output.flush()
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = write!(
-            self.output,
-            "\x1b_Ga=d,d=I,i={},q=2;\x1b\\\x1b[?1049l\x1b[?25h",
-            self.image_id
-        );
-        let _ = self.output.flush();
-    }
-}
-
-fn write_frame(
+/// Draws a PNG frame scaled to fit `area`, replacing any earlier image with
+/// the same `image_id`. The escape sequence is written in one call so it is
+/// never interleaved with other output.
+pub fn draw_image(
     output: &mut impl Write,
     image_id: u32,
-    area: &Placement,
+    area: Area,
     png: &[u8],
 ) -> io::Result<()> {
-    write!(output, "\x1b[{};{}H", area.row, area.column)?;
+    let (width, height) = png_size(png)?;
+    let placement = Window::current().fit(area, width, height);
+    let mut buffer = Vec::with_capacity(png.len() * 4 / 3 + 1024);
+    write_frame(&mut buffer, image_id, placement, png)?;
+    output.write_all(&buffer)?;
+    output.flush()
+}
+
+/// Removes the image with `image_id` from the screen.
+pub fn clear_image(output: &mut impl Write, image_id: u32) -> io::Result<()> {
+    write!(output, "\x1b_Ga=d,d=I,i={image_id},q=2;\x1b\\")?;
+    output.flush()
+}
+
+fn png_size(png: &[u8]) -> io::Result<(u32, u32)> {
+    if png.len() < 24 || &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid PNG video frame",
+        ));
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    if width == 0 || height == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty PNG video frame",
+        ));
+    }
+    Ok((width, height))
+}
+
+fn write_frame(output: &mut impl Write, image_id: u32, area: Area, png: &[u8]) -> io::Result<()> {
+    write!(output, "\x1b[{};{}H", area.y + 1, area.x + 1)?;
     // Encoding 3,072 bytes produces the protocol's maximum 4,096-byte payload.
     let mut encoded = [0; 4096];
     let mut chunks = png.chunks(3072).peekable();
@@ -127,10 +142,11 @@ fn write_frame(
     while let Some(chunk) = chunks.next() {
         let more = u8::from(chunks.peek().is_some());
         if first {
+            // q=2 suppresses replies, which would otherwise arrive as input.
             write!(
                 output,
                 "\x1b_Ga=T,f=100,i={image_id},q=2,C=1,c={},r={},m={more};",
-                area.columns, area.rows
+                area.width, area.height
             )?;
             first = false;
         } else {
@@ -153,13 +169,13 @@ mod tests {
     fn splits_a_frame_into_protocol_sized_chunks() -> io::Result<()> {
         let png = vec![0x81; 3073];
         let mut output = Vec::new();
-        let area = Placement {
-            column: 2,
-            row: 3,
-            columns: 32,
-            rows: 9,
+        let area = Area {
+            x: 1,
+            y: 2,
+            width: 32,
+            height: 9,
         };
-        write_frame(&mut output, 7, &area, &png)?;
+        write_frame(&mut output, 7, area, &png)?;
 
         let rendered = std::str::from_utf8(&output)
             .unwrap()
@@ -176,5 +192,41 @@ mod tests {
         assert_eq!(STANDARD.decode(payload).unwrap(), png[3072..]);
         assert_eq!(chunks.next(), Some(""));
         Ok(())
+    }
+
+    #[test]
+    fn fits_and_centers_an_image_inside_an_area() {
+        let window = Window {
+            columns: 100,
+            rows: 40,
+            cell_width: 10.0,
+            cell_height: 20.0,
+        };
+        // A 16:9 frame in a 60×20 pane (600×400 px) is width-bound: 17 rows.
+        let pane = Area {
+            x: 40,
+            y: 3,
+            width: 60,
+            height: 20,
+        };
+        assert_eq!(
+            window.fit(pane, 1280, 720),
+            Area {
+                x: 40,
+                y: 4,
+                width: 60,
+                height: 17
+            }
+        );
+        // In the full window (1000×800 px) it is width-bound again.
+        assert_eq!(
+            window.fit(window.area(), 1280, 720),
+            Area {
+                x: 0,
+                y: 6,
+                width: 100,
+                height: 28
+            }
+        );
     }
 }

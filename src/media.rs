@@ -1,167 +1,87 @@
-use crate::Input;
-use anyhow::{Context, Result, ensure};
+use crate::player::Input;
+use anyhow::{Context, Result};
 use std::io::{self, Read};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::process::{Child, ChildStdout, Command, Stdio};
 
-#[derive(Default)]
-struct Process(Mutex<Option<Child>>);
-
-impl Process {
-    fn start<P>(
-        &self,
-        command: &mut Command,
-        interrupted: &AtomicBool,
-        take_pipe: impl FnOnce(&mut Child) -> Option<P>,
-    ) -> io::Result<P> {
-        let mut state = self.0.lock().unwrap();
-        if interrupted.load(Ordering::Relaxed) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let child = state.insert(command.spawn()?);
-        take_pipe(child).ok_or_else(|| io::Error::other("child pipe is unavailable"))
-    }
-
-    fn kill(&self) {
-        if let Some(child) = self.0.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
-    }
-
-    fn wait(&self) -> io::Result<Option<ExitStatus>> {
-        loop {
-            {
-                let mut state = self.0.lock().unwrap();
-                let Some(child) = state.as_mut() else {
-                    return Ok(None);
-                };
-                if let Some(status) = child.try_wait()? {
-                    *state = None;
-                    return Ok(Some(status));
-                }
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
+/// Decoding parameters for [`spawn`].
+pub struct Decode {
+    pub fps: u16,
+    pub width: u16,
+    pub height: u16,
+    /// Output sample rate and channel count, or `None` to drop audio.
+    pub audio: Option<(u32, u16)>,
 }
 
-#[derive(Default)]
-struct Processes {
-    interrupted: AtomicBool,
-    decoder: Process,
-}
-
-pub struct Playback(Arc<Processes>);
-
-impl Playback {
-    pub fn new() -> Result<Self> {
-        let processes = Arc::new(Processes::default());
-        let on_signal = Arc::clone(&processes);
-        ctrlc::set_handler(move || {
-            on_signal.interrupted.store(true, Ordering::Relaxed);
-            on_signal.decoder.kill();
-        })
-        .context("could not install the interrupt handler")?;
-        Ok(Self(processes))
-    }
-
-    pub fn interrupted(&self) -> bool {
-        self.0.interrupted.load(Ordering::Relaxed)
-    }
-
-    pub fn decode(
-        &self,
-        input: &Input,
-        fps: u16,
-        width: u16,
-        height: u16,
-        audio: Option<(u32, u16)>,
-    ) -> Result<ChildStdout> {
-        let mut ffmpeg = Command::new("ffmpeg");
-        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        let source = match input {
-            Input::File(path) => path.as_os_str(),
-            Input::Url(url) => {
-                ffmpeg.args(["-rw_timeout", "15000000"]);
-                url.as_os_str()
-            }
-        };
-        let video_filter = format!(
-            "fps={fps}:start_time=0,scale=w='max(1,min({width},{height}*dar))':h='max(1,min({height},{width}/dar))',setsar=1"
-        );
-        ffmpeg.args(["-i"]).arg(source).args([
-            "-map",
-            "0:V:0",
-            "-vf",
-            &video_filter,
-            "-c:v",
-            "png",
-            "-pix_fmt",
-            "rgb24",
-            "-compression_level",
-            "1",
-            "-threads:v",
-            "2",
-        ]);
-        if let Some((rate, channels)) = audio {
-            ffmpeg
-                .args([
-                    "-map",
-                    "0:a:0?",
-                    "-af",
-                    "aresample=async=1:first_pts=0",
-                    "-c:a",
-                    "pcm_f32le",
-                    "-ar",
-                ])
-                .arg(rate.to_string())
-                .arg("-ac")
-                .arg(channels.to_string());
+/// Starts FFmpeg writing a streaming AVI with PNG video and `f32` PCM audio.
+pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
+    let Decode {
+        fps,
+        width,
+        height,
+        audio,
+    } = *decode;
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    let source = match input {
+        Input::File(path) => path.as_os_str(),
+        Input::Url(url) => {
+            ffmpeg.args(["-rw_timeout", "15000000"]);
+            url.as_os_str()
         }
+    };
+    let video_filter = format!(
+        "fps={fps}:start_time=0,scale=w='max(1,min({width},{height}*dar))':h='max(1,min({height},{width}/dar))',setsar=1"
+    );
+    ffmpeg.args(["-i"]).arg(source).args([
+        "-map",
+        "0:V:0",
+        "-vf",
+        &video_filter,
+        "-c:v",
+        "png",
+        "-pix_fmt",
+        "rgb24",
+        "-compression_level",
+        "1",
+        "-threads:v",
+        "2",
+    ]);
+    if let Some((rate, channels)) = audio {
         ffmpeg
             .args([
-                "-flush_packets",
-                "1",
-                "-max_interleave_delta",
-                "500000",
-                "-f",
-                "avi",
-                "pipe:1",
+                "-map",
+                "0:a:0?",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-c:a",
+                "pcm_f32le",
+                "-ar",
             ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        self.0
-            .decoder
-            .start(&mut ffmpeg, &self.0.interrupted, |child| {
-                child.stdout.take()
-            })
-            .context("could not start ffmpeg; install FFmpeg and make sure it is on PATH")
+            .arg(rate.to_string())
+            .arg("-ac")
+            .arg(channels.to_string());
     }
-
-    pub fn stop(&self) {
-        self.0.decoder.kill();
-    }
-
-    pub fn finish_decoder(&self) -> Result<()> {
-        if let Some(status) = self.0.decoder.wait()? {
-            ensure!(
-                status.success(),
-                "FFmpeg could not open or decode the video ({status})"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Playback {
-    fn drop(&mut self) {
-        self.0.decoder.kill();
-        let _ = self.0.decoder.wait();
-    }
+    ffmpeg
+        .args([
+            "-flush_packets",
+            "1",
+            "-max_interleave_delta",
+            "500000",
+            "-f",
+            "avi",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = ffmpeg
+        .spawn()
+        .context("could not start ffmpeg; install FFmpeg and make sure it is on PATH")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("ffmpeg output pipe is unavailable")?;
+    Ok((child, stdout))
 }
 
 pub enum Packet<'a> {

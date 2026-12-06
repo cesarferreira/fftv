@@ -43,7 +43,7 @@ Stream the *Big Buck Bunny* trailer from W3C.
 ffkitty 'https://media.w3.org/2010/05/bunny/trailer.mp4'
 ```
 
-Playback fits the terminal and restores the previous screen when it ends. Press **Ctrl+C** to stop. Video follows the audio clock, so a slow terminal drops frames instead of drifting out of sync. Lower the frame rate or maximum image size if playback looks choppy.
+Playback fits the terminal and restores the previous screen when it ends. Press **Space** to pause or resume, and **q**, **Esc** or **Ctrl+C** to stop. Video follows the audio clock, so a slow terminal drops frames instead of drifting out of sync. Lower the frame rate or maximum image size if playback looks choppy.
 
 An IPTV frontend can pass a provider's stream URL on standard input while leaving terminal output attached. `--url-stdin` keeps the URL out of the `ffkitty` command line. FFmpeg receives it as a subprocess argument.
 

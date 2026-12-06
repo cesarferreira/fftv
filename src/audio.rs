@@ -62,7 +62,8 @@ where
                 let timestamp = info.timestamp();
                 let latency = timestamp.playback.duration_since(timestamp.callback);
                 let mut state = lock(&state);
-                let available = state.samples.len().min(data.len());
+                let queued = if state.paused { 0 } else { state.samples.len() };
+                let available = queued.min(data.len());
                 let available = available - available % channels;
                 for (out, sample) in data.iter_mut().zip(state.samples.drain(..available)) {
                     *out = T::from_sample(sample);
@@ -95,6 +96,10 @@ struct State {
     /// Frames of real audio handed to the device so far.
     played: u64,
     last: Option<Chunk>,
+    /// While paused the device plays silence and the clock stands still.
+    paused: bool,
+    /// Set when playback stops so a waiting push returns immediately.
+    closed: bool,
 }
 
 /// The most recent buffer handed to the device.
@@ -124,13 +129,27 @@ impl Sink {
 
     /// Queues interleaved little-endian `f32` samples. Once more than
     /// [`QUEUE_LIMIT`] is queued it waits for the device to catch up, which
-    /// back-pressures FFmpeg. The wait is bounded so a stalled device cannot
-    /// hang the reader.
+    /// back-pressures FFmpeg. While playing, the wait is bounded so a stalled
+    /// device cannot hang the reader; while paused it lasts until resume or
+    /// [`Sink::close`].
     pub fn push(&self, pcm: &[u8]) {
         let limit =
             (QUEUE_LIMIT.as_secs_f64() * f64::from(self.rate) * f64::from(self.channels)) as usize;
-        let deadline = Instant::now() + MAX_PUSH_WAIT;
-        while lock(&self.state).samples.len() > limit && Instant::now() < deadline {
+        let mut deadline = Instant::now() + MAX_PUSH_WAIT;
+        loop {
+            let state = lock(&self.state);
+            if state.closed {
+                return;
+            }
+            if state.samples.len() <= limit {
+                break;
+            }
+            if state.paused {
+                deadline = Instant::now() + MAX_PUSH_WAIT;
+            } else if Instant::now() >= deadline {
+                break;
+            }
+            drop(state);
             std::thread::sleep(Duration::from_millis(10));
         }
         let samples = pcm
@@ -139,6 +158,23 @@ impl Sink {
             .iter()
             .map(|b| f32::from_le_bytes(*b));
         lock(&self.state).samples.extend(samples);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        lock(&self.state).paused = paused;
+    }
+
+    /// Stops accepting audio and silences the device.
+    pub fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.paused = true;
+        state.samples.clear();
+    }
+
+    /// Whether every queued sample has been handed to the device.
+    pub fn is_drained(&self) -> bool {
+        lock(&self.state).samples.is_empty()
     }
 
     /// Seconds of the stream that are audible right now, or `None` before the
