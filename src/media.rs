@@ -81,7 +81,7 @@ impl Playback {
         audio: Option<(u32, u16)>,
     ) -> Result<ChildStdout> {
         let mut ffmpeg = Command::new("ffmpeg");
-        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-re"]);
+        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         let source = match input {
             Input::File(path) => path.as_os_str(),
             Input::Url(url) => {
