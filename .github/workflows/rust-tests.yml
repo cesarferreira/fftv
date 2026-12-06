@@ -22,8 +22,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
-      - name: Install ALSA headers
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Install ALSA headers and FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev ffmpeg
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
