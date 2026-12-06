@@ -1,22 +1,20 @@
 mod browser;
 mod catalog;
 mod favorites;
-mod player;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use ffkitty::{Options, Window};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
     #[command(subcommand)]
     source: Source,
-
-    /// Use a specific ffkitty executable
-    #[arg(long, global = true)]
-    player: Option<PathBuf>,
 
     /// Use an alternate favorites file
     #[arg(long, global = true)]
@@ -74,6 +72,7 @@ fn main() -> Result<()> {
                 }
                 Err(error) => return Err(error).context("invalid FFTV_PASSWORD"),
             };
+            forget_credentials();
             ensure!(
                 !username.is_empty() && !password.is_empty(),
                 "a username and password are required"
@@ -86,11 +85,33 @@ fn main() -> Result<()> {
             catalog::load_xtream(&server, &username, &password, extension)?
         }
         Source::M3u { input } => {
+            forget_credentials();
             eprintln!("Loading channels…");
             catalog::load_m3u(&input)?
         }
     };
     let favorites = favorites::Favorites::open(cli.favorites_file)?;
-    let player = player::Player::new(cli.player, cli.mute)?;
-    browser::browse(channels, favorites, &player)
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let on_signal = Arc::clone(&interrupted);
+    ctrlc::set_handler(move || on_signal.store(true, Ordering::Relaxed))
+        .context("could not set up the interrupt handler")?;
+    let (width, height) = Window::current().decode_size(640, 360);
+    let options = Options {
+        fps: 24,
+        width,
+        height,
+        mute: cli.mute,
+    };
+    browser::browse(channels, favorites, options, &interrupted)
+}
+
+/// Removes provider credentials from the environment so the FFmpeg processes
+/// started for playback do not inherit them.
+fn forget_credentials() {
+    // SAFETY: called from `main` before any other thread starts, so nothing
+    // can read the environment concurrently.
+    unsafe {
+        std::env::remove_var("FFTV_PASSWORD");
+        std::env::remove_var("FFTV_USERNAME");
+    }
 }

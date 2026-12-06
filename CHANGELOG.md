@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 - Keep video in sync with audio: frames follow the audio device's clock and late frames are dropped. Audio now plays in-process, so `ffplay` is no longer required.
 - Press Space in `ffkitty` to pause and resume playback, and `q` or Esc to stop.
 - Expose the player as the `ffkitty` library crate so other interfaces can embed playback.
+- Play channels in `fftv` beside the channel list instead of taking over the terminal. Space pauses, `f` maximizes the video, and `/` starts a search, since letters are now shortcuts.
+- Remove the `fftv --player` option: `fftv` no longer launches a separate `ffkitty` process.
 
 ## [0.1.0] - 2026-01-01
 
