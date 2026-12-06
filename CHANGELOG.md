@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 - Press Space in `ffkitty` to pause and resume playback, and `q` or Esc to stop.
 - Expose the player as the `ffkitty` library crate so other interfaces can embed playback.
 - Play channels in `fftv` beside the channel list instead of taking over the terminal. Space pauses, `f` maximizes the video, and `/` starts a search, since letters are now shortcuts.
+- Resize the `fftv` panes by dragging the border or with `<` and `>`. The list starts narrower, at 30% of the width, and `fftv` remembers the width.
 - Remember the selected channel in `fftv` and select it again on the next launch.
 - Remove the `fftv --player` option: `fftv` no longer launches a separate `ffkitty` process.
 - Expose Xtream programme listings and the XMLTV feed through the `fftv` Rust library.

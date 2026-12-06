@@ -1,5 +1,5 @@
 use crate::favorites::Favorites;
-use crate::last_channel::LastChannel;
+use crate::memory::Memory;
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -29,13 +29,16 @@ const IDLE: Duration = Duration::from_millis(100);
 pub fn browse(
     channels: Vec<Channel>,
     favorites: Favorites,
-    last_channel: &LastChannel,
+    memory: &Memory,
     options: Options,
     interrupted: &AtomicBool,
 ) -> Result<()> {
     let mut browser = Browser::new(channels, favorites);
-    if let Some(key) = last_channel.load() {
+    if let Some(key) = memory.last_channel.load() {
         browser.select_key(&key);
+    }
+    if let Some(width) = memory.list_width.load().and_then(|w| w.parse().ok()) {
+        browser.list_width = clamp_width(width);
     }
     let mut session = Session::open()?;
     let mut playback: Option<Playback> = None;
@@ -101,6 +104,8 @@ pub fn browse(
                 if matches!(
                     mouse.kind,
                     MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left)
                         | MouseEventKind::ScrollUp
                         | MouseEventKind::ScrollDown
                 ) =>
@@ -125,7 +130,7 @@ pub fn browse(
                 let name = channel.name.clone();
                 let input = Input::Url(OsString::from(channel.url.as_str()));
                 // Remembering is a convenience, so a failure must not stop playback.
-                let _ = last_channel.save(&channel.key);
+                let _ = memory.last_channel.save(&channel.key);
                 // Stop the old stream before the new one claims the audio device.
                 drop(playback.take());
                 ffkitty::clear_image(session.backend(), image_id)?;
@@ -147,6 +152,10 @@ pub fn browse(
                     playing.player.toggle_pause();
                 }
             }
+            Action::Resized => {
+                // Remembering is a convenience, so a failure is not reported.
+                let _ = memory.list_width.save(&browser.list_width.to_string());
+            }
             Action::ToggleFullscreen => {
                 browser.fullscreen = playback.is_some() && !browser.fullscreen;
             }
@@ -154,7 +163,7 @@ pub fn browse(
     }
     drop(playback);
     if let Some(channel) = browser.selected() {
-        let _ = last_channel.save(&channel.key);
+        let _ = memory.last_channel.save(&channel.key);
     }
     ffkitty::clear_image(session.backend(), image_id)?;
     Ok(())
@@ -247,6 +256,10 @@ struct HitAreas {
     favorites: Rect,
     /// Where video frames go, when the player pane is visible.
     video: Option<Rect>,
+    /// The two border columns between the list and the player, and the
+    /// area they divide, for dragging the divider.
+    divider: Option<(u16, u16)>,
+    split: Rect,
 }
 
 #[derive(Debug, PartialEq)]
@@ -256,6 +269,17 @@ enum Action {
     Play,
     TogglePause,
     ToggleFullscreen,
+    /// The list width changed and should be remembered.
+    Resized,
+}
+
+/// The channel list's default share of the width, in percent.
+const LIST_WIDTH: u16 = 30;
+const LIST_WIDTH_RANGE: std::ops::RangeInclusive<u16> = 15..=70;
+const RESIZE_STEP: u16 = 5;
+
+fn clamp_width(percent: u16) -> u16 {
+    percent.clamp(*LIST_WIDTH_RANGE.start(), *LIST_WIDTH_RANGE.end())
 }
 
 struct Browser {
@@ -267,6 +291,10 @@ struct Browser {
     searching: bool,
     /// Whether the video fills the terminal.
     fullscreen: bool,
+    /// The channel list's share of the width, in percent.
+    list_width: u16,
+    /// Whether the divider is being dragged.
+    resizing: bool,
     visible: Vec<usize>,
     list: ListState,
     last_click: Option<(usize, Instant)>,
@@ -282,6 +310,8 @@ impl Browser {
             query: String::new(),
             searching: false,
             fullscreen: false,
+            list_width: LIST_WIDTH,
+            resizing: false,
             visible: Vec::new(),
             list: ListState::default(),
             last_click: None,
@@ -379,10 +409,21 @@ impl Browser {
                 self.searching = true;
                 self.fullscreen = false;
             }
+            (KeyCode::Char('<'), _) => return self.resize(-(RESIZE_STEP as i16)),
+            (KeyCode::Char('>'), _) => return self.resize(RESIZE_STEP as i16),
             (KeyCode::Char('q'), _) => return Action::Exit,
             _ => {}
         }
         Action::Continue
+    }
+
+    fn resize(&mut self, by: i16) -> Action {
+        let width = clamp_width(self.list_width.saturating_add_signed(by));
+        if width == self.list_width {
+            return Action::Continue;
+        }
+        self.list_width = width;
+        Action::Resized
     }
 
     /// Esc steps back one level: full screen, then search, then the query,
@@ -424,6 +465,24 @@ impl Browser {
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left)
+                if areas.divider.is_some_and(|(left, right)| {
+                    (left..=right).contains(&mouse.column) && areas.split.contains(position)
+                }) =>
+            {
+                self.resizing = true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.resizing && areas.split.width > 0 => {
+                // The dragged column becomes the list's right border.
+                let columns = u32::from(mouse.column.saturating_sub(areas.split.x)) + 1;
+                let percent = (columns * 100 + u32::from(areas.split.width) / 2)
+                    / u32::from(areas.split.width);
+                self.list_width = clamp_width(percent as u16);
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.resizing => {
+                self.resizing = false;
+                return Action::Resized;
+            }
+            MouseEventKind::Down(MouseButton::Left)
                 if areas.video.is_some_and(|video| video.contains(position)) =>
             {
                 return Action::TogglePause;
@@ -464,7 +523,7 @@ impl Browser {
         let [main, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
         let [left, right] =
-            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+            Layout::horizontal([Constraint::Percentage(self.list_width), Constraint::Fill(1)])
                 .areas(main);
         let [top, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(left);
         let [search, favorites] =
@@ -541,7 +600,7 @@ impl Browser {
                 if self.searching {
                     "Type to search · ↑↓ Select · Enter or Esc Done".dim()
                 } else {
-                    "↑↓ Select · Enter Play · Space Pause · f Full screen · / Search · Tab Favorites · Ctrl+F ★ · q Quit".dim()
+                    "↑↓ Select · Enter Play · Space Pause · f Full screen · / Search · < > Resize · Tab Favorites · Ctrl+F ★ · q Quit".dim()
                 }
             },
             |message| message.yellow(),
@@ -551,6 +610,8 @@ impl Browser {
             list,
             favorites,
             video,
+            divider: Some((left.right().saturating_sub(1), right.x)),
+            split: main,
         }
     }
 
@@ -667,6 +728,53 @@ mod tests {
         let channel = event(left, areas.list.x + 5, areas.list.y);
         assert_eq!(browser.mouse(channel, areas), Action::Continue);
         assert_eq!(browser.mouse(channel, areas), Action::Play);
+        Ok(())
+    }
+
+    #[test]
+    fn list_width_changes_with_keys_and_by_dragging_the_divider() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut areas = HitAreas::default();
+        let now = playing(false);
+        terminal.draw(|frame| areas = browser.draw(frame, Some(&now)))?;
+        // The list takes 30% by default, and the player the rest.
+        assert_eq!(areas.divider, Some((29, 30)));
+        assert_eq!(areas.video.unwrap().x, 31);
+
+        assert_eq!(press(&mut browser, KeyCode::Char('>')), Action::Resized);
+        assert_eq!(browser.list_width, 35);
+        for _ in 0..10 {
+            press(&mut browser, KeyCode::Char('<'));
+        }
+        assert_eq!(browser.list_width, 15);
+        assert_eq!(press(&mut browser, KeyCode::Char('<')), Action::Continue);
+
+        terminal.draw(|frame| areas = browser.draw(frame, Some(&now)))?;
+        let (border, _) = areas.divider.unwrap();
+        let mouse = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        let left = MouseButton::Left;
+        assert_eq!(
+            browser.mouse(mouse(MouseEventKind::Down(left), border), areas),
+            Action::Continue
+        );
+        browser.mouse(mouse(MouseEventKind::Drag(left), 49), areas);
+        assert_eq!(browser.list_width, 50);
+        browser.mouse(mouse(MouseEventKind::Drag(left), 95), areas);
+        assert_eq!(browser.list_width, 70);
+        assert_eq!(
+            browser.mouse(mouse(MouseEventKind::Up(left), 95), areas),
+            Action::Resized
+        );
+        // Without a drag in progress, a drag event changes nothing.
+        browser.mouse(mouse(MouseEventKind::Drag(left), 20), areas);
+        assert_eq!(browser.list_width, 70);
         Ok(())
     }
 
