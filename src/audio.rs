@@ -62,7 +62,8 @@ where
                 let timestamp = info.timestamp();
                 let latency = timestamp.playback.duration_since(timestamp.callback);
                 let mut state = lock(&state);
-                let available = state.samples.len().min(data.len());
+                let queued = if state.paused { 0 } else { state.samples.len() };
+                let available = queued.min(data.len());
                 let available = available - available % channels;
                 for (out, sample) in data.iter_mut().zip(state.samples.drain(..available)) {
                     *out = T::from_sample(sample);
@@ -95,6 +96,12 @@ struct State {
     /// Frames of real audio handed to the device so far.
     played: u64,
     last: Option<Chunk>,
+    /// While paused the device plays silence and the clock stands still.
+    paused: bool,
+    /// The position reported while paused, captured when pausing.
+    frozen: Option<f64>,
+    /// Set when playback stops so a waiting push returns immediately.
+    closed: bool,
 }
 
 /// The most recent buffer handed to the device.
@@ -124,13 +131,27 @@ impl Sink {
 
     /// Queues interleaved little-endian `f32` samples. Once more than
     /// [`QUEUE_LIMIT`] is queued it waits for the device to catch up, which
-    /// back-pressures FFmpeg. The wait is bounded so a stalled device cannot
-    /// hang the reader.
+    /// back-pressures FFmpeg. While playing, the wait is bounded so a stalled
+    /// device cannot hang the reader; while paused it lasts until resume or
+    /// [`Sink::close`].
     pub fn push(&self, pcm: &[u8]) {
         let limit =
             (QUEUE_LIMIT.as_secs_f64() * f64::from(self.rate) * f64::from(self.channels)) as usize;
-        let deadline = Instant::now() + MAX_PUSH_WAIT;
-        while lock(&self.state).samples.len() > limit && Instant::now() < deadline {
+        let mut deadline = Instant::now() + MAX_PUSH_WAIT;
+        loop {
+            let state = lock(&self.state);
+            if state.closed {
+                return;
+            }
+            if state.samples.len() <= limit {
+                break;
+            }
+            if state.paused {
+                deadline = Instant::now() + MAX_PUSH_WAIT;
+            } else if Instant::now() >= deadline {
+                break;
+            }
+            drop(state);
             std::thread::sleep(Duration::from_millis(10));
         }
         let samples = pcm
@@ -141,18 +162,35 @@ impl Sink {
         lock(&self.state).samples.extend(samples);
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        let mut state = lock(&self.state);
+        if paused && !state.paused {
+            state.frozen = state.position(self.rate);
+        } else if !paused {
+            state.frozen = None;
+        }
+        state.paused = paused;
+    }
+
+    /// Stops accepting audio and silences the device.
+    pub fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.paused = true;
+        state.samples.clear();
+    }
+
+    /// Whether every queued sample has been handed to the device.
+    pub fn is_drained(&self) -> bool {
+        lock(&self.state).samples.is_empty()
+    }
+
     /// Seconds of the stream that are audible right now, or `None` before the
     /// device has asked for any audio. It stops advancing when the queue runs
     /// dry, so video waits for audio instead of drifting ahead of it.
     pub fn position(&self) -> Option<f64> {
         let state = lock(&self.state);
-        let chunk = state.last.as_ref()?;
-        Some(position(
-            chunk.start,
-            chunk.frames,
-            self.rate,
-            signed_seconds(Instant::now(), chunk.audible_at),
-        ))
+        state.frozen.or_else(|| state.position(self.rate))
     }
 
     /// How long until everything queued so far has been heard.
@@ -161,6 +199,18 @@ impl Sink {
         let queued = state.samples.len() / usize::from(self.channels).max(1);
         let latency = state.last.as_ref().map_or(Duration::ZERO, |c| c.latency);
         Duration::from_secs_f64(queued as f64 / f64::from(self.rate.max(1))) + latency
+    }
+}
+
+impl State {
+    fn position(&self, rate: u32) -> Option<f64> {
+        let chunk = self.last.as_ref()?;
+        Some(position(
+            chunk.start,
+            chunk.frames,
+            rate,
+            signed_seconds(Instant::now(), chunk.audible_at),
+        ))
     }
 }
 
@@ -194,5 +244,26 @@ mod tests {
         assert_eq!(position(48_000, 12_000, 48_000, -0.05), 0.95);
         // The queue ran dry, so time stops at the last real sample.
         assert_eq!(position(48_000, 12_000, 48_000, 2.0), 1.25);
+    }
+
+    #[test]
+    fn position_freezes_the_moment_playback_pauses() {
+        let sink = Sink {
+            state: Arc::default(),
+            rate: 48_000,
+            channels: 2,
+        };
+        lock(&sink.state).last = Some(Chunk {
+            start: 0,
+            frames: 48_000,
+            audible_at: Instant::now(),
+            latency: Duration::ZERO,
+        });
+        sink.set_paused(true);
+        let paused = sink.position().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(sink.position(), Some(paused));
+        sink.set_paused(false);
+        assert!(sink.position().unwrap() > paused);
     }
 }
