@@ -2,21 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-
-- Add `fftv`, a Ratatui channel browser with Xtream and M3U sources, search, favorites, and mouse controls.
-- Keep video in sync with audio: frames follow the audio device's clock and late frames are dropped. Audio now plays in-process, so `ffplay` is no longer required.
-- Press Space in `ffkitty` to pause and resume playback, and `q` or Esc to stop.
-- Expose the player as the `ffkitty` library crate so other interfaces can embed playback.
-- Play channels in `fftv` beside the channel list instead of taking over the terminal. Space pauses, `f` maximizes the video, and `/` starts a search, since letters are now shortcuts.
-- Resize the `fftv` panes by dragging the border or with `<` and `>`. The list starts narrower, at 30% of the width, and `fftv` remembers the width.
-- Remember the selected channel in `fftv` and select it again on the next launch.
-- Remove the `fftv --player` option: `fftv` no longer launches a separate `ffkitty` process.
-- Expose Xtream programme listings and the XMLTV feed through the `fftv` Rust library.
-- Use `~/.config/fftv/streams.yaml` by default on macOS, honor `XDG_CONFIG_HOME`, and fall back to existing streams files in Application Support.
-
-## [0.1.0] - 2026-01-01
+## [0.1.0] - 2026-12-06
 
 ### 🚀 Features
 
-- Play local files and stream URLs in Kitty-compatible terminals, with optional audio.
+- Play videos in Kitty-compatible terminals
+- Add fftv IPTV channel browser
+- Play channels beside the list in fftv ([#3](https://github.com/cesarferreira/fftv/issues/3))
+- Reopen fftv on the last selected channel ([#4](https://github.com/cesarferreira/fftv/issues/4))
+- Fetch Xtream programme guides for embedding ([#5](https://github.com/cesarferreira/fftv/issues/5))
+- Resize the fftv panes and remember the width ([#6](https://github.com/cesarferreira/fftv/issues/6))
+- Let the player begin at an offset ([#8](https://github.com/cesarferreira/fftv/issues/8))
+- Load Xtream movies, series and episodes into the catalog ([#9](https://github.com/cesarferreira/fftv/issues/9))
+- Add Movies and Series tabs, programme guides and a details panel ([#10](https://github.com/cesarferreira/fftv/issues/10))
+- Show posters beside movie and series details, with --no-posters to turn them off ([#14](https://github.com/cesarferreira/fftv/issues/14))
+- Open saved streams by name from streams.yaml and add them with fftv add
+- Pause, seek and scrub in the ffkitty player, and split it into its own ffkitty/ folder
+
+### 🐛 Bug Fixes
+
+- Install fftv alongside ffkitty with make install ([#7](https://github.com/cesarferreira/fftv/issues/7))
+- Stream-parse provider catalogs into typed structs and test them ([#11](https://github.com/cesarferreira/fftv/issues/11))
+- Play without sound when no audio device exists and keep ALSA noise off the screen ([#12](https://github.com/cesarferreira/fftv/issues/12))
+- Refresh stale guides, correct next-episode, local guide times and render only visible rows ([#13](https://github.com/cesarferreira/fftv/issues/13))
+- Use the documented streams config path on macOS
+
+### 💼 Other
+
+- Added sample
+- Updated readme
+- Keep video in sync with audio ([#1](https://github.com/cesarferreira/fftv/issues/1))
+- Pause playback with Space and expose the player as a library ([#2](https://github.com/cesarferreira/fftv/issues/2))
+
+### 📚 Documentation
+
+- Restyle the README and add a screenshot
+
+### ⚙️ Miscellaneous Tasks
+
+- Track Cargo.lock
+- Install FFmpeg so the seek test can make its clip
+- Write the release changelog at the workspace root
