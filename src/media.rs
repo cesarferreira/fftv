@@ -10,6 +10,8 @@ pub struct Decode {
     pub height: u16,
     /// Output sample rate and channel count, or `None` to drop audio.
     pub audio: Option<(u32, u16)>,
+    /// Where in the input to begin.
+    pub start: std::time::Duration,
 }
 
 /// Starts FFmpeg writing a streaming AVI with PNG video and `f32` PCM audio.
@@ -19,9 +21,13 @@ pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
         width,
         height,
         audio,
+        start,
     } = *decode;
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if !start.is_zero() {
+        ffmpeg.arg("-ss").arg(start.as_secs().to_string());
+    }
     let source = match input {
         Input::File(path) => path.as_os_str(),
         Input::Url(url) => {

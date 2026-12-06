@@ -102,6 +102,7 @@ fn main() -> Result<()> {
         width,
         height,
         mute: cli.mute,
+        start: std::time::Duration::ZERO,
     };
     let memory = memory::Memory::beside(favorites.path());
     browser::browse(channels, favorites, &memory, options, &interrupted)

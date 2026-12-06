@@ -26,6 +26,8 @@ pub struct Options {
     pub height: u16,
     /// Play without audio.
     pub mute: bool,
+    /// Where in the input to begin; zero plays from the start.
+    pub start: Duration,
 }
 
 /// What [`Player::poll`] wants the caller to do next.
@@ -85,6 +87,7 @@ impl Player {
                 width: options.width,
                 height: options.height,
                 audio: sink.as_ref().map(|s| (s.rate(), s.channels())),
+                start: options.start,
             },
         )?;
         let (frames, queue) = mpsc::sync_channel(usize::from(options.fps));

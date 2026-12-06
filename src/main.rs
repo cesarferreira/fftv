@@ -92,6 +92,7 @@ fn main() -> Result<ExitCode> {
             width,
             height,
             mute: cli.mute,
+            start: std::time::Duration::ZERO,
         },
     )?;
     let exit = play(&mut player, &interrupted);
