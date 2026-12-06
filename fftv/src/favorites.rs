@@ -24,6 +24,10 @@ impl Favorites {
         Ok(Self { path, keys })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.keys.contains(key)
     }

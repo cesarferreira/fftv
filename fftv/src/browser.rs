@@ -1,5 +1,6 @@
 use crate::catalog::Channel;
 use crate::favorites::Favorites;
+use crate::last_channel::LastChannel;
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -28,10 +29,14 @@ const IDLE: Duration = Duration::from_millis(100);
 pub fn browse(
     channels: Vec<Channel>,
     favorites: Favorites,
+    last_channel: &LastChannel,
     options: Options,
     interrupted: &AtomicBool,
 ) -> Result<()> {
     let mut browser = Browser::new(channels, favorites);
+    if let Some(key) = last_channel.load() {
+        browser.select_key(&key);
+    }
     let mut session = Session::open()?;
     let mut playback: Option<Playback> = None;
     let image_id = std::process::id().max(1);
@@ -119,6 +124,8 @@ pub fn browse(
                 };
                 let name = channel.name.clone();
                 let input = Input::Url(OsString::from(channel.url.as_str()));
+                // Remembering is a convenience, so a failure must not stop playback.
+                let _ = last_channel.save(&channel.key);
                 // Stop the old stream before the new one claims the audio device.
                 drop(playback.take());
                 ffkitty::clear_image(session.backend(), image_id)?;
@@ -146,6 +153,9 @@ pub fn browse(
         }
     }
     drop(playback);
+    if let Some(channel) = browser.selected() {
+        let _ = last_channel.save(&channel.key);
+    }
     ffkitty::clear_image(session.backend(), image_id)?;
     Ok(())
 }
@@ -284,6 +294,14 @@ impl Browser {
     fn selected(&self) -> Option<&Channel> {
         let index = *self.visible.get(self.list.selected()?)?;
         self.channels.get(index)
+    }
+
+    /// Selects the channel with `key` if it is in the list, keeping the
+    /// first channel selected otherwise.
+    fn select_key(&mut self, key: &str) {
+        if let Some(index) = self.channels.iter().position(|channel| channel.key == key) {
+            self.filter(Some(index));
+        }
     }
 
     fn filter(&mut self, preserve: Option<usize>) {
@@ -649,6 +667,18 @@ mod tests {
         let channel = event(left, areas.list.x + 5, areas.list.y);
         assert_eq!(browser.mouse(channel, areas), Action::Continue);
         assert_eq!(browser.mouse(channel, areas), Action::Play);
+        Ok(())
+    }
+
+    #[test]
+    fn reopens_on_the_remembered_channel() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
+        let second = browser.channels[1].key.clone();
+        browser.select_key(&second);
+        assert_eq!(browser.selected().unwrap().name, "Second");
+        browser.select_key("gone");
+        assert_eq!(browser.selected().unwrap().name, "Second");
         Ok(())
     }
 
