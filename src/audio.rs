@@ -84,6 +84,11 @@ where
         .context("could not open the audio output; use --mute to play without sound")
 }
 
+/// How far decoded audio may run ahead of the speakers.
+const QUEUE_LIMIT: Duration = Duration::from_secs(2);
+/// The longest a push waits for the device before queueing anyway.
+const MAX_PUSH_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct State {
     samples: VecDeque<f32>,
@@ -117,8 +122,17 @@ impl Sink {
         self.channels
     }
 
-    /// Queues interleaved little-endian `f32` samples.
+    /// Queues interleaved little-endian `f32` samples. Once more than
+    /// [`QUEUE_LIMIT`] is queued it waits for the device to catch up, which
+    /// back-pressures FFmpeg. The wait is bounded so a stalled device cannot
+    /// hang the reader.
     pub fn push(&self, pcm: &[u8]) {
+        let limit =
+            (QUEUE_LIMIT.as_secs_f64() * f64::from(self.rate) * f64::from(self.channels)) as usize;
+        let deadline = Instant::now() + MAX_PUSH_WAIT;
+        while lock(&self.state).samples.len() > limit && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let samples = pcm
             .as_chunks::<4>()
             .0
