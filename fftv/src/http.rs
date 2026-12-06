@@ -5,6 +5,8 @@ use ureq::{Agent, Body, http::Response};
 use url::Url;
 
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+/// Provider catalogs are parsed as they stream, so they may be larger.
+pub(crate) const MAX_CATALOG_BYTES: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn http_url(input: &str) -> Result<Url> {
     let url = Url::parse(input)?;

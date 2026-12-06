@@ -39,6 +39,8 @@ pub struct Channel {
     pub rating: String,
     /// Year, genre and similar, joined for display.
     pub meta: String,
+    /// Poster or cover image URL, when the provider supplies one.
+    pub poster: String,
     /// Length of an episode, when known.
     pub runtime: Option<std::time::Duration>,
     pub key: String,
@@ -81,6 +83,7 @@ impl Channel {
             plot: String::new(),
             rating: String::new(),
             meta: String::new(),
+            poster: String::new(),
             runtime: None,
             key,
             name,
@@ -141,81 +144,137 @@ fn media_url(server: &Url, section: &str, username: &str, password: &str, file: 
     url
 }
 
-fn text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.trim().to_owned(),
-        Value::Number(number) => number.to_string(),
-        _ => String::new(),
+/// A provider field that may arrive as text, a number or null.
+#[derive(Default)]
+struct Flex(String);
+
+impl<'de> Deserialize<'de> for Flex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Any {
+            Text(String),
+            Number(serde_json::Number),
+            Other(serde::de::IgnoredAny),
+        }
+        Ok(Self(match Any::deserialize(deserializer)? {
+            Any::Text(text) => text.trim().to_owned(),
+            Any::Number(number) => number.to_string(),
+            Any::Other(_) => String::new(),
+        }))
     }
 }
 
+/// Providers send `[]` where an object is missing; read that as the default.
+fn lenient<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Maybe<T> {
+        Value(T),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Maybe::deserialize(deserializer)? {
+        Maybe::Value(value) => value,
+        Maybe::Other(_) => T::default(),
+    })
+}
+
 /// A rating worth showing: providers send `0` for "unrated".
-fn rating(value: &Value) -> String {
-    text(value)
+fn rating(value: &Flex) -> String {
+    value
+        .0
         .parse::<f32>()
         .ok()
         .filter(|rating| *rating > 0.0)
         .map_or_else(String::new, |rating| format!("{rating:.1}"))
 }
 
+fn extension(value: &Flex) -> &str {
+    if value.0.is_empty() { "mp4" } else { &value.0 }
+}
+
+#[derive(Deserialize)]
+struct Vod {
+    #[serde(default)]
+    name: Flex,
+    #[serde(default)]
+    stream_id: Flex,
+    #[serde(default)]
+    category_id: Flex,
+    #[serde(default)]
+    rating: Flex,
+    #[serde(default)]
+    container_extension: Flex,
+    #[serde(default)]
+    stream_icon: Flex,
+}
+
 pub fn load_movies(client: &XtreamClient) -> Result<Vec<Channel>> {
-    let streams: Vec<Value> = client
+    let streams: Vec<Vod> = client
         .request_json("get_vod_streams", &[])
         .context("could not load the provider's movies")?;
     let groups = categories(client, "get_vod_categories");
     Ok(streams
-        .iter()
+        .into_iter()
         .filter_map(|movie| {
-            let id = text(&movie["stream_id"]);
+            let id = movie.stream_id.0;
             id.parse::<u64>().ok().filter(|&id| id > 0)?;
-            let extension = Some(text(&movie["container_extension"]))
-                .filter(|extension| !extension.is_empty())
-                .unwrap_or_else(|| "mp4".into());
             let url = media_url(
                 &client.server,
                 Kind::Movie.section(),
                 client.username(),
                 client.password(),
-                &format!("{id}.{extension}"),
+                &format!("{id}.{}", extension(&movie.container_extension)),
             );
-            let group = groups
-                .get(&text(&movie["category_id"]))
-                .map_or("", String::as_str);
+            let group = groups.get(&movie.category_id.0).map_or("", String::as_str);
             let key = favorite_key(&[client.server.as_str(), "movie", &id]);
-            let mut channel = Channel::new(
-                Kind::Movie,
-                key,
-                &text(&movie["name"]),
-                group,
-                &id,
-                url,
-                None,
-            );
-            channel.rating = rating(&movie["rating"]);
+            let mut channel = Channel::new(Kind::Movie, key, &movie.name.0, group, &id, url, None);
+            channel.rating = rating(&movie.rating);
+            channel.poster = movie.stream_icon.0;
             Some(channel)
         })
         .collect())
 }
 
+#[derive(Deserialize)]
+struct Show {
+    #[serde(default)]
+    name: Flex,
+    #[serde(default)]
+    series_id: Flex,
+    #[serde(default)]
+    category_id: Flex,
+    #[serde(default)]
+    plot: Flex,
+    #[serde(default)]
+    rating: Flex,
+    #[serde(default)]
+    genre: Flex,
+    #[serde(default, rename = "releaseDate")]
+    release_date: Flex,
+    #[serde(default)]
+    cover: Flex,
+}
+
 pub fn load_series(client: &XtreamClient) -> Result<Vec<Channel>> {
-    let series: Vec<Value> = client
+    let series: Vec<Show> = client
         .request_json("get_series", &[])
         .context("could not load the provider's series")?;
     let groups = categories(client, "get_series_categories");
     Ok(series
-        .iter()
+        .into_iter()
         .filter_map(|show| {
-            let id = text(&show["series_id"]);
+            let id = show.series_id.0;
             let series_id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
-            let group = groups
-                .get(&text(&show["category_id"]))
-                .map_or("", String::as_str);
+            let group = groups.get(&show.category_id.0).map_or("", String::as_str);
             let key = favorite_key(&[client.server.as_str(), "series", &id]);
             // Not playable itself; episodes get their own URLs.
             let mut channel = Channel::new(
                 Kind::Series,
                 key,
-                &text(&show["name"]),
+                &show.name.0,
                 group,
                 &id,
                 client.server.clone(),
@@ -224,13 +283,11 @@ pub fn load_series(client: &XtreamClient) -> Result<Vec<Channel>> {
                     epg_channel_id: None,
                 }),
             );
-            channel.plot = text(&show["plot"]);
-            channel.rating = rating(&show["rating"]);
-            let year = text(&show["releaseDate"])
-                .chars()
-                .take(4)
-                .collect::<String>();
-            channel.meta = [year, text(&show["genre"])]
+            channel.plot = show.plot.0;
+            channel.rating = rating(&show.rating);
+            channel.poster = show.cover.0;
+            let year: String = show.release_date.0.chars().take(4).collect();
+            channel.meta = [year, show.genre.0]
                 .into_iter()
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
@@ -238,6 +295,38 @@ pub fn load_series(client: &XtreamClient) -> Result<Vec<Channel>> {
             Some(channel)
         })
         .collect())
+}
+
+#[derive(Deserialize)]
+struct SeriesInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    episodes: HashMap<String, Vec<Episode>>,
+}
+
+#[derive(Deserialize)]
+struct Episode {
+    #[serde(default)]
+    id: Flex,
+    #[serde(default)]
+    episode_num: Flex,
+    #[serde(default)]
+    title: Flex,
+    #[serde(default)]
+    container_extension: Flex,
+    #[serde(default, deserialize_with = "lenient")]
+    info: EpisodeInfo,
+}
+
+#[derive(Deserialize, Default)]
+struct EpisodeInfo {
+    #[serde(default)]
+    plot: Flex,
+    #[serde(default)]
+    rating: Flex,
+    #[serde(default)]
+    duration_secs: Flex,
+    #[serde(default)]
+    movie_image: Flex,
 }
 
 /// Lists a series' episodes, season by season.
@@ -248,38 +337,34 @@ pub fn load_episodes(client: &XtreamClient, series: &Channel) -> Result<Vec<Chan
         .context("not a series")?
         .stream_id
         .to_string();
-    let info: Value = client
+    let info: SeriesInfo = client
         .request_json("get_series_info", &[("series_id", &id)])
         .context("could not load the episodes")?;
-    let mut seasons: Vec<(u64, &Vec<Value>)> = info["episodes"]
-        .as_object()
+    let mut seasons: Vec<(u64, Vec<Episode>)> = info
+        .episodes
         .into_iter()
-        .flatten()
-        .filter_map(|(season, episodes)| Some((season.parse().ok()?, episodes.as_array()?)))
+        .filter_map(|(season, episodes)| Some((season.parse().ok()?, episodes)))
         .collect();
     seasons.sort_by_key(|&(season, _)| season);
     let mut episodes = Vec::new();
     for (season, list) in seasons {
         for episode in list {
-            let episode_id = text(&episode["id"]);
+            let episode_id = episode.id.0.clone();
             if episode_id.is_empty() {
                 continue;
             }
-            let extension = Some(text(&episode["container_extension"]))
-                .filter(|extension| !extension.is_empty())
-                .unwrap_or_else(|| "mp4".into());
             let url = media_url(
                 &client.server,
                 Kind::Episode.section(),
                 client.username(),
                 client.password(),
-                &format!("{episode_id}.{extension}"),
+                &format!("{episode_id}.{}", extension(&episode.container_extension)),
             );
-            let number = episode["episode_num"].as_u64().unwrap_or(0);
-            let title = text(&episode["title"]);
+            let number: u64 = episode.episode_num.0.parse().unwrap_or(0);
+            let title = &episode.title.0;
             let name = format!(
                 "E{number:02} · {}",
-                title.rsplit(" - ").next().unwrap_or(&title)
+                title.rsplit(" - ").next().unwrap_or(title)
             );
             let key = favorite_key(&[client.server.as_str(), "episode", &episode_id]);
             let mut channel = Channel::new(
@@ -291,10 +376,19 @@ pub fn load_episodes(client: &XtreamClient, series: &Channel) -> Result<Vec<Chan
                 url,
                 None,
             );
-            channel.plot = text(&episode["info"]["plot"]);
-            channel.rating = rating(&episode["info"]["rating"]);
-            channel.runtime = episode["info"]["duration_secs"]
-                .as_u64()
+            channel.plot = episode.info.plot.0;
+            channel.rating = rating(&episode.info.rating);
+            channel.poster = if episode.info.movie_image.0.is_empty() {
+                series.poster.clone()
+            } else {
+                episode.info.movie_image.0
+            };
+            channel.runtime = episode
+                .info
+                .duration_secs
+                .0
+                .parse::<u64>()
+                .ok()
                 .filter(|&secs| secs > 0)
                 .map(std::time::Duration::from_secs);
             episodes.push(channel);
