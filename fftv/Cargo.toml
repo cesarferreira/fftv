@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }

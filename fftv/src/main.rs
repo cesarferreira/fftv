@@ -1,11 +1,11 @@
 mod browser;
-mod catalog;
 mod favorites;
 mod last_channel;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use ffkitty::{Options, Window};
+use fftv::catalog;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;

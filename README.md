@@ -87,6 +87,21 @@ The channel list sits on the left and the player on the right.
 
 Pausing a live channel stops reading the stream, so some providers drop the connection after a long pause. Select the channel again to reconnect.
 
+### Xtream programme guides in Rust
+
+The `fftv` library fetches programme listings with the same provider URL and credentials as the channel catalog.
+
+```rust
+use fftv::xtream::XtreamClient;
+
+let client = XtreamClient::new(server, username, password)?;
+let now_and_next = client.short_epg(stream_id, Some(2))?;
+let schedule = client.channel_epg(stream_id)?;
+let xmltv = client.xmltv()?; // Read the full XMLTV feed without buffering it in memory.
+```
+
+Channels from `fftv::catalog::load_xtream` provide an `xtream.stream_id` for per-channel requests and, when supplied by the provider, an `xtream.epg_channel_id` for matching XMLTV entries. These calls use blocking I/O, so run them on a worker thread when embedding them in an interactive UI.
+
 ## License
 
 MIT
