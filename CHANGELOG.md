@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Play channels in `fftv` beside the channel list instead of taking over the terminal. Space pauses, `f` maximizes the video, and `/` starts a search, since letters are now shortcuts.
 - Remember the selected channel in `fftv` and select it again on the next launch.
 - Remove the `fftv --player` option: `fftv` no longer launches a separate `ffkitty` process.
+- Expose Xtream programme listings and the XMLTV feed through the `fftv` Rust library.
 
 ## [0.1.0] - 2026-01-01
 

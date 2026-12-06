@@ -1,4 +1,3 @@
-use crate::catalog::Channel;
 use crate::favorites::Favorites;
 use crate::last_channel::LastChannel;
 use anyhow::Result;
@@ -12,6 +11,7 @@ use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ffkitty::{Area, Input, Options, Player, Poll};
+use fftv::catalog::Channel;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -622,7 +622,7 @@ mod tests {
             &playlist,
             "#EXTM3U\n#EXTINF:-1,First\nhttps://example.test/1\n#EXTINF:-1,Second\nhttps://example.test/2\n",
         )?;
-        let channels = crate::catalog::load_m3u(&playlist.to_string_lossy())?;
+        let channels = fftv::catalog::load_m3u(&playlist.to_string_lossy())?;
         let favorites = Favorites::open(Some(directory.path().join("favorites.json")))?;
         Ok(Browser::new(channels, favorites))
     }

@@ -1,26 +1,41 @@
+use crate::http::{get, http_client, http_url, read_limited};
+use crate::xtream::XtreamClient;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
-use ureq::{Agent, ResponseExt};
+use ureq::ResponseExt;
 use url::Url;
-
-const MAX_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct Channel {
     pub key: String,
     pub name: String,
     pub group: String,
     pub url: Url,
+    /// Guide identifiers supplied by an Xtream live catalog.
+    pub xtream: Option<XtreamChannelIds>,
     search: String,
 }
 
+pub struct XtreamChannelIds {
+    /// Live stream ID used by the per-channel player API.
+    pub stream_id: u64,
+    /// Channel ID used by the provider's XMLTV feed.
+    pub epg_channel_id: Option<String>,
+}
+
 impl Channel {
-    fn new(key: String, name: &str, group: &str, id: &str, url: Url) -> Self {
+    fn new(
+        key: String,
+        name: &str,
+        group: &str,
+        id: &str,
+        url: Url,
+        xtream: Option<XtreamChannelIds>,
+    ) -> Self {
         let name = display_text(name);
         let name = if name.is_empty() {
             url.host_str().unwrap_or("Channel").to_owned()
@@ -34,6 +49,7 @@ impl Channel {
             name,
             group,
             url,
+            xtream,
             search,
         }
     }
@@ -56,59 +72,30 @@ pub fn load_xtream(
     password: &str,
     extension: &str,
 ) -> Result<Vec<Channel>> {
-    let server = xtream_server(server)?;
-    let agent = http_client();
-    let streams: Vec<XtreamChannel> =
-        xtream_request(&agent, &server, username, password, "get_live_streams")
-            .context("could not load the provider's live channels")?;
-    let categories: Vec<XtreamCategory> =
-        xtream_request(&agent, &server, username, password, "get_live_categories")
-            .unwrap_or_default();
+    let client = XtreamClient::new(server, username, password)?;
+    let streams: Vec<XtreamChannel> = client
+        .request_json("get_live_streams", &[])
+        .context("could not load the provider's live channels")?;
+    let categories: Vec<XtreamCategory> = client
+        .request_json("get_live_categories", &[])
+        .unwrap_or_default();
     let groups = categories
         .into_iter()
         .map(|category| (category.category_id.into_string(), category.category_name))
         .collect();
-    let channels = xtream_channels(&server, username, password, extension, streams, &groups);
+    let channels = xtream_channels(
+        &client.server,
+        username,
+        password,
+        extension,
+        streams,
+        &groups,
+    );
     ensure!(
         !channels.is_empty(),
         "the provider returned no playable live channels"
     );
     Ok(channels)
-}
-
-fn xtream_server(input: &str) -> Result<Url> {
-    let mut url = http_url(input).context("expected an HTTP or HTTPS provider URL")?;
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "use the provider's base URL and enter credentials separately"
-    );
-    url.path_segments_mut()
-        .expect("HTTP URL has a path")
-        .pop_if_empty()
-        .push("");
-    Ok(url)
-}
-
-fn xtream_request<T: serde::de::DeserializeOwned>(
-    agent: &Agent,
-    server: &Url,
-    username: &str,
-    password: &str,
-    action: &str,
-) -> Result<T> {
-    let mut url = server.join("player_api.php")?;
-    url.query_pairs_mut().extend_pairs([
-        ("username", username),
-        ("password", password),
-        ("action", action),
-    ]);
-    let (_, bytes) = get(agent, &url)?;
-    serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!("unexpected provider response; check the server and credentials")
-    })
 }
 
 fn xtream_channels(
@@ -129,7 +116,12 @@ fn xtream_channels(
         .into_iter()
         .filter_map(|stream| {
             let id = stream.stream_id.into_string();
-            id.parse::<u64>().ok().filter(|&id| id > 0)?;
+            let stream_id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
+            let epg_channel_id = match stream.epg_channel_id {
+                Value::String(id) if !id.trim().is_empty() => Some(id),
+                Value::Number(id) => Some(id.to_string()),
+                _ => None,
+            };
             let group = stream
                 .category_id
                 .and_then(|id| groups.get(&id.into_string()))
@@ -145,7 +137,18 @@ fn xtream_channels(
             } else {
                 &stream.name
             };
-            Some(Channel::new(key, name, group, &id, stream_url))
+            let xtream = XtreamChannelIds {
+                stream_id,
+                epg_channel_id,
+            };
+            Some(Channel::new(
+                key,
+                name,
+                group,
+                &id,
+                stream_url,
+                Some(xtream),
+            ))
         })
         .collect()
 }
@@ -171,6 +174,8 @@ struct XtreamChannel {
     name: String,
     stream_id: ProviderId,
     category_id: Option<ProviderId>,
+    #[serde(default)]
+    epg_channel_id: Value,
 }
 
 #[derive(Deserialize)]
@@ -182,13 +187,19 @@ struct XtreamCategory {
 pub fn load_m3u(input: &str) -> Result<Vec<Channel>> {
     let (source, base, bytes) = if input.contains("://") {
         let url = http_url(input).context("expected an HTTP or HTTPS playlist URL")?;
-        let (base, bytes) = get(&http_client(), &url).context("could not load the playlist")?;
+        let response = get(&http_client(), &url).context("could not load the playlist")?;
+        let base = Url::parse(&response.get_uri().to_string())
+            .context("server returned an invalid redirect URL")
+            .context("could not load the playlist")?;
+        let bytes = read_limited(response.into_body().into_reader(), "channel list")
+            .context("could not load the playlist")?;
         (url.into(), Some(base), bytes)
     } else {
         let path = Path::new(input)
             .canonicalize()
             .context("could not find the playlist file")?;
-        let bytes = read_limited(File::open(&path).context("could not open the playlist file")?)?;
+        let input = File::open(&path).context("could not open the playlist file")?;
+        let bytes = read_limited(input, "channel list")?;
         (path.to_string_lossy().into_owned(), None, bytes)
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -218,7 +229,7 @@ fn parse_m3u(text: &str, source: &str, base: Option<&Url>) -> Result<Vec<Channel
             } else {
                 favorite_key(&[source, url.as_str()])
             };
-            channels.push(Channel::new(key, title, group, id, url));
+            channels.push(Channel::new(key, title, group, id, url, None));
         }
     }
     ensure!(
@@ -284,49 +295,6 @@ fn stream_url(input: &str, base: Option<&Url>) -> Option<Url> {
         .then_some(url)
 }
 
-fn http_url(input: &str) -> Result<Url> {
-    let url = Url::parse(input)?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https") && url.has_host(),
-        "expected an HTTP or HTTPS URL"
-    );
-    Ok(url)
-}
-
-fn http_client() -> Agent {
-    Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(25)))
-        .build()
-        .into()
-}
-
-fn get(agent: &Agent, url: &Url) -> Result<(Url, Vec<u8>)> {
-    let response = agent
-        .get(url.as_str())
-        .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(status) => anyhow::anyhow!("server returned HTTP {status}"),
-            _ => anyhow::anyhow!("network request failed"),
-        })?;
-    let effective_url = Url::parse(&response.get_uri().to_string())
-        .context("server returned an invalid redirect URL")?;
-    let bytes = read_limited(response.into_body().into_reader())?;
-    Ok((effective_url, bytes))
-}
-
-fn read_limited(input: impl Read) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_CATALOG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("could not read the channel list"))?;
-    ensure!(
-        bytes.len() as u64 <= MAX_CATALOG_BYTES,
-        "channel list exceeds 32 MiB"
-    );
-    Ok(bytes)
-}
-
 fn favorite_key(parts: &[&str]) -> String {
     let mut digest = Sha256::new();
     for part in parts {
@@ -357,6 +325,7 @@ mod tests {
             "https://example.test/streams/demo.m3u8"
         );
         assert_eq!(channels[1].group, "Test Group");
+        assert!(channels[0].xtream.is_none());
         assert!(channels[0].matches("demo, hd"));
         assert!(channels[0].matches("local"));
         Ok(())
@@ -364,19 +333,34 @@ mod tests {
 
     #[test]
     fn xtream_escapes_credentials_and_keeps_favorites_across_password_changes() -> Result<()> {
-        let server = xtream_server("https://example.test/iptv")?;
+        let client = XtreamClient::new("https://example.test/iptv", "user/name", "p?#")?;
+        let server = &client.server;
         let channels = || {
-            serde_json::from_str(r#"[{"name":"Demo","stream_id":2,"category_id":"4"}]"#).unwrap()
+            serde_json::from_str(
+                r#"[
+                    {"name":"Demo","stream_id":2,"category_id":"4","epg_channel_id":"demo.gb"},
+                    {"name":"Other","stream_id":"3","epg_channel_id":null},
+                    {"name":"Another","stream_id":4},
+                    {"name":"No guide","stream_id":5,"epg_channel_id":false}
+                ]"#,
+            )
+            .unwrap()
         };
         let groups = [("4".to_string(), "News".to_string())].into();
-        let original = xtream_channels(&server, "user/name", "p?#", "ts", channels(), &groups);
-        let changed = xtream_channels(&server, "user/name", "next", "m3u8", channels(), &groups);
+        let original = xtream_channels(server, "user/name", "p?#", "ts", channels(), &groups);
+        let changed = xtream_channels(server, "user/name", "next", "m3u8", channels(), &groups);
         assert_eq!(
             original[0].url.as_str(),
             "https://example.test/iptv/live/user%2Fname/p%3F%23/2.ts"
         );
         assert_eq!(changed[0].group, "News");
         assert_eq!(original[0].key, changed[0].key);
+        let ids = original[0].xtream.as_ref().unwrap();
+        assert_eq!(ids.stream_id, 2);
+        assert_eq!(ids.epg_channel_id.as_deref(), Some("demo.gb"));
+        assert_eq!(original[1].xtream.as_ref().unwrap().epg_channel_id, None);
+        assert_eq!(original[2].xtream.as_ref().unwrap().epg_channel_id, None);
+        assert_eq!(original[3].xtream.as_ref().unwrap().epg_channel_id, None);
         Ok(())
     }
 }
