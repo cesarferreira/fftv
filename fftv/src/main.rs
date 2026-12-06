@@ -1,6 +1,8 @@
 mod browser;
 mod favorites;
+mod guides;
 mod memory;
+mod playback;
 mod view;
 
 use anyhow::{Context, Result, ensure};
