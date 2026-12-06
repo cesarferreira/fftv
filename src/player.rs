@@ -30,6 +30,21 @@ pub struct Options {
     pub start: Duration,
 }
 
+impl Default for Options {
+    /// 24 fps within 640x360, with audio, from the start. Use
+    /// `Options { mute: true, ..Options::default() }` so new fields do not
+    /// break your code.
+    fn default() -> Self {
+        Self {
+            fps: 24,
+            width: 640,
+            height: 360,
+            mute: false,
+            start: Duration::ZERO,
+        }
+    }
+}
+
 /// What [`Player::poll`] wants the caller to do next.
 pub enum Poll<'a> {
     /// Show this PNG frame now.

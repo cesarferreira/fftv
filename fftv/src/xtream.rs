@@ -1,6 +1,6 @@
 //! Fetch programme listings from an Xtream-compatible provider.
 
-use crate::http::{get, http_client, http_url, read_limited};
+use crate::http::{MAX_CATALOG_BYTES, get, http_client, http_url};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -114,8 +114,9 @@ impl XtreamClient {
             .append_pair("action", action)
             .extend_pairs(params);
         let response = get(&self.agent, &url)?;
-        let bytes = read_limited(response.into_body().into_reader(), "provider response")?;
-        serde_json::from_slice(&bytes)
+        // Parsed while streaming, so a large catalog is never held as raw bytes.
+        let reader = response.into_body().into_reader().take(MAX_CATALOG_BYTES);
+        serde_json::from_reader(std::io::BufReader::new(reader))
             .map_err(|_| anyhow!("unexpected provider response; check the server and credentials"))
     }
 
