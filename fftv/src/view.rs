@@ -10,6 +10,8 @@ pub enum Status {
 /// One browsable list: a tab, or the episodes of a series.
 pub struct View {
     pub title: String,
+    /// The series this lists episodes of; empty for a tab.
+    pub key: String,
     /// The tab this list belongs to.
     pub kind: Kind,
     pub items: Vec<Channel>,
@@ -24,6 +26,7 @@ impl View {
     pub fn new(title: &str, kind: Kind, items: Vec<Channel>, status: Status) -> Self {
         Self {
             title: title.to_owned(),
+            key: String::new(),
             kind,
             items,
             status,
