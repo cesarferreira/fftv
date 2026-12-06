@@ -34,8 +34,13 @@ cargo install --path .
 
 ```bash
 ffkitty ~/Videos/example.mp4
-ffkitty 'https://example.com/live/channel.m3u8'
 ffkitty --mute --fps 15 --max-width 480 --max-height 270 ~/Videos/example.mp4
+```
+
+Stream the *Big Buck Bunny* trailer from W3C.
+
+```bash
+ffkitty 'https://media.w3.org/2010/05/bunny/trailer.mp4'
 ```
 
 Playback fits the terminal and restores the previous screen when it ends. Press **Ctrl+C** to stop. Lower the frame rate or maximum image size if the terminal connection is slow.
