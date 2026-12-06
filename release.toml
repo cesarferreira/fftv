@@ -6,4 +6,5 @@ tag-name = "v{{version}}"
 
 # Regenerate CHANGELOG.md with git-cliff inside cargo-release's release commit.
 # --tag treats the not-yet-tagged commits as belonging to the version being released.
-pre-release-hook = ["git-cliff", "-o", "CHANGELOG.md", "--tag", "v{{version}}"]
+# Runs once per crate, from the workspace root so it writes the single root changelog over all commits.
+pre-release-hook = ["sh", "-c", "cd \"$WORKSPACE_ROOT\" && git-cliff -o CHANGELOG.md --tag v{{version}}"]
