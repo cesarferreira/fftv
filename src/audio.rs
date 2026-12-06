@@ -98,6 +98,8 @@ struct State {
     last: Option<Chunk>,
     /// While paused the device plays silence and the clock stands still.
     paused: bool,
+    /// The position reported while paused, captured when pausing.
+    frozen: Option<f64>,
     /// Set when playback stops so a waiting push returns immediately.
     closed: bool,
 }
@@ -161,7 +163,13 @@ impl Sink {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        lock(&self.state).paused = paused;
+        let mut state = lock(&self.state);
+        if paused && !state.paused {
+            state.frozen = state.position(self.rate);
+        } else if !paused {
+            state.frozen = None;
+        }
+        state.paused = paused;
     }
 
     /// Stops accepting audio and silences the device.
@@ -182,13 +190,7 @@ impl Sink {
     /// dry, so video waits for audio instead of drifting ahead of it.
     pub fn position(&self) -> Option<f64> {
         let state = lock(&self.state);
-        let chunk = state.last.as_ref()?;
-        Some(position(
-            chunk.start,
-            chunk.frames,
-            self.rate,
-            signed_seconds(Instant::now(), chunk.audible_at),
-        ))
+        state.frozen.or_else(|| state.position(self.rate))
     }
 
     /// How long until everything queued so far has been heard.
@@ -197,6 +199,18 @@ impl Sink {
         let queued = state.samples.len() / usize::from(self.channels).max(1);
         let latency = state.last.as_ref().map_or(Duration::ZERO, |c| c.latency);
         Duration::from_secs_f64(queued as f64 / f64::from(self.rate.max(1))) + latency
+    }
+}
+
+impl State {
+    fn position(&self, rate: u32) -> Option<f64> {
+        let chunk = self.last.as_ref()?;
+        Some(position(
+            chunk.start,
+            chunk.frames,
+            rate,
+            signed_seconds(Instant::now(), chunk.audible_at),
+        ))
     }
 }
 
@@ -230,5 +244,26 @@ mod tests {
         assert_eq!(position(48_000, 12_000, 48_000, -0.05), 0.95);
         // The queue ran dry, so time stops at the last real sample.
         assert_eq!(position(48_000, 12_000, 48_000, 2.0), 1.25);
+    }
+
+    #[test]
+    fn position_freezes_the_moment_playback_pauses() {
+        let sink = Sink {
+            state: Arc::default(),
+            rate: 48_000,
+            channels: 2,
+        };
+        lock(&sink.state).last = Some(Chunk {
+            start: 0,
+            frames: 48_000,
+            audible_at: Instant::now(),
+            latency: Duration::ZERO,
+        });
+        sink.set_paused(true);
+        let paused = sink.position().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(sink.position(), Some(paused));
+        sink.set_paused(false);
+        assert!(sink.position().unwrap() > paused);
     }
 }
