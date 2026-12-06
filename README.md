@@ -69,9 +69,9 @@ fftv xtream 'https://provider.example:8443' --username 'YOUR_USERNAME'
 
 In the public example, search for `Canal Universidad` to try a live channel.
 
-For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers. `fftv` also remembers the selected channel and opens on it next time.
+For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers. `fftv` also remembers the selected channel and the list width, and opens with them next time.
 
-The channel list sits on the left and the player on the right.
+The channel list sits on the left and the player on the right. Drag the border between them, or press `<` and `>`, to resize. `fftv` remembers the width.
 
 | Key | Action |
 | --- | --- |
@@ -79,6 +79,7 @@ The channel list sits on the left and the player on the right.
 | Enter or double-click | Play the selected channel |
 | Space or click the video | Pause or resume |
 | `f` | Maximize the video or return to the list |
+| `<` `>` or drag the border | Make the channel list narrower or wider |
 | `/` | Search by channel name, group, or ID. Enter or Esc finishes |
 | Tab or click **Favorites** | Show only favorites |
 | Ctrl+F or click the star | Save or remove a favorite |

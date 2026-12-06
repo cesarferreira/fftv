@@ -1,6 +1,6 @@
 mod browser;
 mod favorites;
-mod last_channel;
+mod memory;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -103,8 +103,8 @@ fn main() -> Result<()> {
         height,
         mute: cli.mute,
     };
-    let last_channel = last_channel::LastChannel::beside(favorites.path());
-    browser::browse(channels, favorites, &last_channel, options, &interrupted)
+    let memory = memory::Memory::beside(favorites.path());
+    browser::browse(channels, favorites, &memory, options, &interrupted)
 }
 
 /// Removes provider credentials from the environment so the FFmpeg processes
