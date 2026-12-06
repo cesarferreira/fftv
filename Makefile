@@ -13,13 +13,15 @@ build:
 build-release:
 	cargo build --workspace --release
 
-# Install debug binary to ~/.cargo/bin
+# Install debug binaries (ffkitty and fftv) to ~/.cargo/bin
 install:
 	cargo install --path . --locked --bins --debug --force
+	cargo install --path fftv --locked --bins --debug --force
 
-# Install release binary to ~/.cargo/bin
+# Install release binaries (ffkitty and fftv) to ~/.cargo/bin
 install-release:
 	cargo install --path . --locked --bins --force
+	cargo install --path fftv --locked --bins --force
 
 # Clean build artifacts
 clean:
