@@ -82,7 +82,7 @@ For an Xtream stream URL containing `/live/`, use everything before `/live/` as 
 
 ### Saved streams
 
-Keep your sources in `~/.config/fftv/streams.yaml` (`$XDG_CONFIG_HOME/fftv/` if set; the platform's config directory elsewhere) and open one by name with `fftv home`.
+On macOS and Linux, keep your sources in `~/.config/fftv/streams.yaml` and open one by name with `fftv home`. If you set `XDG_CONFIG_HOME` to an absolute path, `fftv` uses `$XDG_CONFIG_HOME/fftv/streams.yaml`. On macOS, if neither an absolute `XDG_CONFIG_HOME` nor `~/.config/fftv/streams.yaml` is present, `fftv` falls back to an existing `~/Library/Application Support/fftv/streams.yaml`. Other platforms use their system config directory.
 
 ```yaml
 streams:

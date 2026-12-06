@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - Remember the selected channel in `fftv` and select it again on the next launch.
 - Remove the `fftv --player` option: `fftv` no longer launches a separate `ffkitty` process.
 - Expose Xtream programme listings and the XMLTV feed through the `fftv` Rust library.
+- Use `~/.config/fftv/streams.yaml` by default on macOS, honor `XDG_CONFIG_HOME`, and fall back to existing streams files in Application Support.
 
 ## [0.1.0] - 2026-01-01
 

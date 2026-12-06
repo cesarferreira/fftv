@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
+#[cfg(not(target_os = "macos"))]
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `streams.yaml`: saved sources, opened with `fftv <name>`.
 #[derive(Default, Deserialize, Serialize)]
@@ -31,10 +32,34 @@ pub enum Stream {
 }
 
 pub fn path() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::home_dir().context("no home directory found; use --config")?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        Ok(macos_path(&home, xdg.as_deref()))
+    }
+
+    #[cfg(not(target_os = "macos"))]
     Ok(ProjectDirs::from("", "", "fftv")
         .context("no config directory found; use --config")?
         .config_dir()
         .join("streams.yaml"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_path(home: &Path, xdg: Option<&Path>) -> PathBuf {
+    if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+        return xdg.join("fftv/streams.yaml");
+    }
+
+    let default = home.join(".config/fftv/streams.yaml");
+    let legacy = home.join("Library/Application Support/fftv/streams.yaml");
+    if matches!(default.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        && legacy.is_file()
+    {
+        return legacy;
+    }
+    default
 }
 
 pub fn load(file: Option<PathBuf>, name: &str) -> Result<Stream> {
@@ -129,7 +154,7 @@ pub fn add(file: Option<PathBuf>) -> Result<String> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     // A temporary file is created private (0600), so passwords are never exposed.
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -142,7 +167,7 @@ pub fn add(file: Option<PathBuf>) -> Result<String> {
     Ok(name)
 }
 
-fn warn_if_readable_by_others(path: &std::path::Path) {
+fn warn_if_readable_by_others(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -163,6 +188,41 @@ fn warn_if_readable_by_others(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_prefers_dot_config_and_falls_back_to_an_existing_legacy_file() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let default_dir = home.path().join(".config/fftv");
+        let legacy_dir = home.path().join("Library/Application Support/fftv");
+        let default = default_dir.join("streams.yaml");
+        let legacy = legacy_dir.join("streams.yaml");
+
+        assert_eq!(macos_path(home.path(), None), default);
+
+        std::fs::create_dir_all(legacy_dir)?;
+        std::fs::write(&legacy, "streams: {}\n")?;
+        assert_eq!(macos_path(home.path(), None), legacy);
+
+        std::fs::create_dir_all(default_dir)?;
+        std::fs::write(&default, "streams: {}\n")?;
+        assert_eq!(macos_path(home.path(), None), default);
+        Ok(())
+    }
+
+    #[test]
+    fn macos_honors_an_absolute_xdg_config_home() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let xdg = home.path().join("custom-config");
+        assert_eq!(
+            macos_path(home.path(), Some(&xdg)),
+            xdg.join("fftv/streams.yaml")
+        );
+        assert_eq!(
+            macos_path(home.path(), Some(Path::new("relative"))),
+            home.path().join(".config/fftv/streams.yaml")
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_both_types_and_rejects_typos() {

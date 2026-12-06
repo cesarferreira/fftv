@@ -31,7 +31,7 @@ struct Cli {
     #[arg(long, global = true)]
     mute: bool,
 
-    /// Use an alternate streams file (default: the config directory's streams.yaml)
+    /// Use an alternate streams file (macOS/Linux default: ~/.config/fftv/streams.yaml or $XDG_CONFIG_HOME/fftv/streams.yaml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
