@@ -1,11 +1,11 @@
 <div align="center">
-  <h1>ffkitty</h1>
+  <h1>fftv</h1>
 
-  <p><strong>Play videos in terminals with Kitty graphics</strong></p>
+  <p><strong>Browse IPTV and play video in Kitty-compatible terminals</strong></p>
 
   <p>
-    <a href="https://github.com/cesarferreira/ffkitty/actions/workflows/rust-tests.yml">
-      <img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/cesarferreira/ffkitty/rust-tests.yml?branch=main&logo=github&color=007ACC&label=tests">
+    <a href="https://github.com/cesarferreira/fftv/actions/workflows/rust-tests.yml">
+      <img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/cesarferreira/fftv/rust-tests.yml?branch=main&logo=github&color=007ACC&label=tests">
     </a>
     <a href="https://crates.io/crates/ffkitty"><img alt="Crates.io" src="https://img.shields.io/crates/v/ffkitty?color=blue"></a>
     <a href="https://crates.io/crates/ffkitty"><img src="https://img.shields.io/crates/d/ffkitty.svg?color=blue" alt="Downloads"></a>
@@ -50,6 +50,28 @@ An IPTV frontend can pass a provider's stream URL on standard input while leavin
 ```bash
 printf '%s\n' "$STREAM_URL" | ffkitty --url-stdin
 ```
+
+## IPTV with fftv
+
+`fftv` is the companion channel browser in this Cargo workspace. Install it alongside `ffkitty`.
+
+```bash
+cargo install --path fftv
+```
+
+Open a public playlist, a local playlist file, or an Xtream-compatible account.
+
+```bash
+fftv m3u 'https://iptv-org.github.io/iptv/categories/education.m3u'
+fftv m3u ./channels.m3u
+fftv xtream 'https://provider.example:8443' --username 'YOUR_USERNAME'
+```
+
+In the public example, search for `Canal Universidad` to try a live channel.
+
+`fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers.
+
+Type to search by channel name, group, or ID. Use the arrow keys or mouse wheel to move, and press Enter or double-click to watch. Click the star or press Ctrl+F to save a favorite. Click **Favorites** or press Tab to filter. Ctrl+C stops playback and returns to the channel browser. Esc clears the search or closes the browser.
 
 ## License
 

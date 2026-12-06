@@ -1,0 +1,27 @@
+[package]
+name = "fftv"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Browse and play IPTV channels with ffkitty"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
+ctrlc = { version = "3", features = ["termination"] }
+directories = "6"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+ureq = "3"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["signal"] }
