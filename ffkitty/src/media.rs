@@ -1,7 +1,10 @@
 use crate::player::Input;
 use anyhow::{Context, Result};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 /// Decoding parameters for [`spawn`].
 pub struct Decode {
@@ -15,7 +18,11 @@ pub struct Decode {
 }
 
 /// Starts FFmpeg writing a streaming AVI with PNG video and `f32` PCM audio.
-pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
+/// The input's total length, filled in once FFmpeg has opened it. It stays
+/// empty for live streams.
+pub type Length = Arc<OnceLock<Duration>>;
+
+pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout, Length)> {
     let Decode {
         fps,
         width,
@@ -24,7 +31,7 @@ pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
         start,
     } = *decode;
     let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    ffmpeg.args(["-hide_banner", "-loglevel", "info", "-nostats", "-nostdin"]);
     if !start.is_zero() {
         ffmpeg.arg("-ss").arg(start.as_secs().to_string());
     }
@@ -79,7 +86,7 @@ pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = ffmpeg
         .spawn()
         .context("could not start ffmpeg; install FFmpeg and make sure it is on PATH")?;
@@ -87,7 +94,40 @@ pub fn spawn(input: &Input, decode: &Decode) -> Result<(Child, ChildStdout)> {
         .stdout
         .take()
         .context("ffmpeg output pipe is unavailable")?;
-    Ok((child, stdout))
+    let stderr = child
+        .stderr
+        .take()
+        .context("ffmpeg log pipe is unavailable")?;
+    let length = Length::default();
+    let found = Arc::clone(&length);
+    // The log is only read for the length, never shown, because it can hold
+    // the stream URL. It must be drained or FFmpeg would block writing it.
+    thread::Builder::new()
+        .name("ffkitty-log".into())
+        .spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                if let Some(length) = parse_length(&String::from_utf8_lossy(&line)) {
+                    let _ = found.set(length);
+                }
+            }
+        })
+        .context("could not start the ffmpeg log reader")?;
+    Ok((child, stdout, length))
+}
+
+/// Reads the `  Duration: 00:01:23.45, start: ...` line FFmpeg prints for an input.
+fn parse_length(line: &str) -> Option<Duration> {
+    let time = line
+        .trim_start()
+        .strip_prefix("Duration: ")?
+        .split(',')
+        .next()?;
+    let mut parts = time.trim().split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    let total = hours * 3600.0 + minutes * 60.0 + seconds;
+    (total.is_finite() && total > 0.0).then(|| Duration::from_secs_f64(total))
 }
 
 pub enum Packet<'a> {
@@ -220,6 +260,14 @@ fn declares_audio(headers: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_length_ffmpeg_reports() {
+        let line = "  Duration: 01:02:03.50, start: 0.000000, bitrate: 1234 kb/s";
+        assert_eq!(parse_length(line), Some(Duration::from_secs_f64(3723.5)));
+        assert_eq!(parse_length("  Duration: N/A, bitrate: N/A"), None);
+        assert_eq!(parse_length("Input #0, mpegts, from 'x':"), None);
+    }
 
     #[test]
     fn detects_an_audio_stream_header_and_keeps_empty_video_slots() -> io::Result<()> {

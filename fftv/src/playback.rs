@@ -2,7 +2,7 @@ use anyhow::Result;
 use ffkitty::{Input, Options, Player};
 use fftv::catalog::{Channel, Kind};
 use std::ffi::OsString;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What to play, copied out of the catalog.
 #[derive(Clone)]
@@ -34,16 +34,8 @@ impl Target {
 pub struct Playback {
     pub player: Player,
     pub target: Target,
-    /// The options playback actually started with, e.g. muted after a fallback.
-    options: Options,
     pub started: bool,
     pub fullscreen: bool,
-    /// Where in the programme playback began.
-    offset: Duration,
-    /// Time spent playing before the current run.
-    played: Duration,
-    /// When the current run of playing began; `None` while paused or connecting.
-    pub since: Option<Instant>,
 }
 
 impl Playback {
@@ -64,53 +56,22 @@ impl Playback {
         Ok(Self {
             player,
             target,
-            options,
             started: false,
             fullscreen,
-            offset,
-            played: Duration::ZERO,
-            since: None,
         })
     }
 
-    fn position(&self) -> Duration {
-        self.offset + self.played + self.since.map_or(Duration::ZERO, |s| s.elapsed())
+    pub fn toggle_pause(&mut self) {
+        self.player.toggle_pause();
     }
 
-    pub fn toggle_pause(&mut self) {
-        let paused = self.player.toggle_pause();
-        if !self.started {
+    /// Jumps `by` earlier or later. Live streams, which have no length, do not seek.
+    pub fn seek(&mut self, forward: bool, by: Duration, message: &mut Option<String>) {
+        if self.target.kind == Kind::Live || !self.started {
             return;
         }
-        if paused {
-            self.played += self.since.take().map_or(Duration::ZERO, |s| s.elapsed());
-        } else {
-            self.since = Some(Instant::now());
-        }
-    }
-
-    /// Restarts playback `by` earlier or later. Live streams cannot seek.
-    pub fn seek(self, forward: bool, by: Duration, message: &mut Option<String>) -> Option<Self> {
-        if self.target.kind == Kind::Live || !self.started {
-            return Some(self);
-        }
-        let now = self.position();
-        let mut to = if forward {
-            now + by
-        } else {
-            now.saturating_sub(by)
-        };
-        if let Some(runtime) = self.target.runtime {
-            to = to.min(runtime.saturating_sub(Duration::from_secs(5)));
-        }
-        let (target, fullscreen, options) = (self.target.clone(), self.fullscreen, self.options);
-        drop(self);
-        match Playback::start(target, to, options, fullscreen) {
-            Ok(playback) => Some(playback),
-            Err(error) => {
-                *message = Some(format!("{error:#}"));
-                None
-            }
+        if let Err(error) = self.player.seek_by(forward, by) {
+            *message = Some(format!("{error:#}"));
         }
     }
 
@@ -121,8 +82,8 @@ impl Playback {
             kind: self.target.kind,
             started: self.started,
             paused: self.player.paused(),
-            position: self.position(),
-            runtime: self.target.runtime,
+            position: self.player.position(),
+            runtime: self.player.duration().or(self.target.runtime),
             programme,
         }
     }

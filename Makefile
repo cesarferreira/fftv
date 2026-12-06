@@ -15,12 +15,12 @@ build-release:
 
 # Install debug binaries (ffkitty and fftv) to ~/.cargo/bin
 install:
-	cargo install --path . --locked --bins --debug --force
+	cargo install --path ffkitty --locked --bins --debug --force
 	cargo install --path fftv --locked --bins --debug --force
 
 # Install release binaries (ffkitty and fftv) to ~/.cargo/bin
 install-release:
-	cargo install --path . --locked --bins --force
+	cargo install --path ffkitty --locked --bins --force
 	cargo install --path fftv --locked --bins --force
 
 # Clean build artifacts
@@ -50,7 +50,7 @@ lint:
 
 # Run with arguments (usage: make run ARGS="video.mp4")
 run:
-	cargo run -- $(ARGS)
+	cargo run -p ffkitty -- $(ARGS)
 
 # Quick demo
 demo: install

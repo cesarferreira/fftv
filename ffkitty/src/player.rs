@@ -1,5 +1,5 @@
 use crate::audio::{self, Sink};
-use crate::media::{self, Avi, Decode, Packet};
+use crate::media::{self, Avi, Decode, Length, Packet};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read};
@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// What to play.
+#[derive(Clone)]
 pub enum Input {
     File(PathBuf),
     Url(OsString),
@@ -68,6 +69,11 @@ enum Message {
 /// video frame when the audio clock reaches it. Dropping the player stops
 /// playback.
 pub struct Player {
+    input: Input,
+    options: Options,
+    length: Length,
+    /// The length carried over from before a seek.
+    known: Option<Duration>,
     decoder: Child,
     output: Option<audio::Output>,
     queue: Option<Receiver<Message>>,
@@ -95,7 +101,7 @@ impl Player {
             Some(audio::Output::open()?)
         };
         let sink = output.as_ref().map(|o| o.sink().clone());
-        let (decoder, stdout) = media::spawn(
+        let (decoder, stdout, length) = media::spawn(
             input,
             &Decode {
                 fps: options.fps,
@@ -111,6 +117,10 @@ impl Player {
             .spawn(move || read(stdout, &frames, sink))
             .context("could not start the media reader")?;
         Ok(Self {
+            input: input.clone(),
+            options,
+            length,
+            known: None,
             decoder,
             output,
             queue: Some(queue),
@@ -124,6 +134,49 @@ impl Player {
             paused: false,
             read_all: false,
             tail: None,
+        })
+    }
+
+    /// Where in the video playback is, which includes any `start` offset. It
+    /// stays put while paused and is exact right after a seek.
+    pub fn position(&self) -> Duration {
+        self.options.start + Duration::from_secs_f64(self.index as f64 * self.frame)
+    }
+
+    /// The video's length, once FFmpeg has reported it. Live streams have none.
+    pub fn duration(&self) -> Option<Duration> {
+        self.length.get().copied().or(self.known)
+    }
+
+    /// Jumps to `to`, which is clamped to the video, by restarting FFmpeg
+    /// there; network sources need a server that allows ranged requests.
+    /// Playback resumes if it was paused. Returns `false`, doing nothing, when
+    /// the length is unknown, as for live streams. On error the video keeps
+    /// playing where it was.
+    pub fn seek_to(&mut self, to: Duration) -> Result<bool> {
+        let Some(total) = self.duration() else {
+            return Ok(false);
+        };
+        let to = to.min(total.saturating_sub(Duration::from_secs(2)));
+        let mut next = Player::start(
+            &self.input,
+            Options {
+                start: to,
+                ..self.options
+            },
+        )?;
+        next.known = Some(total);
+        *self = next;
+        Ok(true)
+    }
+
+    /// Jumps `by` forward or back from the current position; see [`Player::seek_to`].
+    pub fn seek_by(&mut self, forward: bool, by: Duration) -> Result<bool> {
+        let now = self.position();
+        self.seek_to(if forward {
+            now + by
+        } else {
+            now.saturating_sub(by)
         })
     }
 

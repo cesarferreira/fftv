@@ -617,6 +617,7 @@ dependencies = [
  "cpal",
  "crossterm",
  "ctrlc",
+ "tempfile",
 ]
 
 [[package]]

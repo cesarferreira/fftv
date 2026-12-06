@@ -136,7 +136,6 @@ pub fn browse(
                     }
                     if !playing.started {
                         playing.started = true;
-                        playing.since = Some(Instant::now());
                         dirty = true;
                     }
                     wait = Duration::ZERO;
@@ -253,12 +252,9 @@ pub fn browse(
                 }
             }
             Action::Seek(forward, by) => {
-                if let Some(playing) = playback.take() {
-                    playback = playing.seek(forward, by, &mut browser.message);
+                if let Some(playing) = &mut playback {
+                    playing.seek(forward, by, &mut browser.message);
                     placed = None;
-                    if playback.is_none() {
-                        ffkitty::clear_image(session.backend(), image_id)?;
-                    }
                 }
             }
             Action::Resized => {

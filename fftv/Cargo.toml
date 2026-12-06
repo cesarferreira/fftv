@@ -14,7 +14,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
-ffkitty = { path = "..", version = "0.1.0" }
+ffkitty = { path = "../ffkitty", version = "0.1.0" }
 directories = "6"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rpassword = "7"

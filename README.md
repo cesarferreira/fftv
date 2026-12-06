@@ -26,7 +26,7 @@
 Requires [Rust](https://rustup.rs) **1.100+**, `ffmpeg` on `PATH`, and a terminal that supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), such as Kitty or Ghostty. Audio plays through the system's default output device; on Linux, building needs the ALSA development headers (`libasound2-dev` on Debian and Ubuntu).
 
 ```bash
-cargo install --path .
+cargo install --path ffkitty
 ```
 
 <a id="quickstart"></a>
@@ -43,7 +43,16 @@ Stream the *Big Buck Bunny* trailer from W3C.
 ffkitty 'https://media.w3.org/2010/05/bunny/trailer.mp4'
 ```
 
-Playback fits the terminal and restores the previous screen when it ends. Press **Space** to pause or resume, and **q**, **Esc** or **Ctrl+C** to stop. Video follows the audio clock, so a slow terminal drops frames instead of drifting out of sync. Lower the frame rate or maximum image size if playback looks choppy.
+Playback fits the terminal and restores the previous screen when it ends. The bottom line shows the position, a seek bar and the length.
+
+| Key | Action |
+| --- | --- |
+| Space | Pause or resume |
+| ← → (Shift for a minute) | Jump 10 seconds back or forward |
+| Click or drag the seek bar | Scrub to that point, which jumps when you let go |
+| `q`, Esc or Ctrl+C | Stop |
+
+Jumping restarts FFmpeg at the new point, so a stream needs a server that allows ranged requests. Live streams have no length, so they have no seek bar and do not jump. Video follows the audio clock, so a slow terminal drops frames instead of drifting out of sync. Lower the frame rate or maximum image size if playback looks choppy.
 
 An IPTV frontend can pass a provider's stream URL on standard input while leaving terminal output attached. `--url-stdin` keeps the URL out of the `ffkitty` command line. FFmpeg receives it as a subprocess argument.
 
@@ -53,7 +62,7 @@ printf '%s\n' "$STREAM_URL" | ffkitty --url-stdin
 
 ## IPTV with fftv
 
-`fftv` is the companion channel browser in this Cargo workspace. It plays channels in a pane beside the channel list, using the same player as `ffkitty`.
+`fftv` is the companion channel browser in this Cargo workspace. It plays channels in a pane beside the channel list, using the `ffkitty` player library, which provides pause, seeking and the clock. The workspace has two crates: `ffkitty/` is the player and its command, and `fftv/` is the IPTV browser that depends on it.
 
 ```bash
 cargo install --path fftv
@@ -117,7 +126,7 @@ The list sits on the left and the player and details on the right. Drag the bord
 | Esc | Leave full screen, then search, then clear the query, then close a series, then quit |
 | `q` or Ctrl+C | Quit |
 
-Seeking restarts the stream at the new position, so it needs a server that supports ranged requests, and the clock is approximate. Live channels cannot seek.
+Seeking works as in `ffkitty`: it restarts the stream at the new position, so it needs a server that supports ranged requests, and the clock is approximate. Live channels cannot seek.
 
 Pausing a live channel stops reading the stream, so some providers drop the connection after a long pause. Select the channel again to reconnect.
 

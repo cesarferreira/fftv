@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::{cursor, execute, terminal};
 use ffkitty::{Area, Input, Options, Player, Poll, Window};
 use std::ffi::OsString;
@@ -149,6 +152,14 @@ fn play(player: &mut Player, interrupted: &AtomicBool) -> Result<Exit> {
 struct Screen {
     output: Stdout,
     image_id: u32,
+    /// The status line as last drawn, so it is only redrawn when it changes.
+    drawn: String,
+    /// Where the seek bar is on the status line: first column and width.
+    bar: Option<(u16, u16)>,
+    /// The position being dragged to; the seek happens when the button is released.
+    scrub: Option<Duration>,
+    /// Why the last seek failed.
+    note: Option<String>,
 }
 
 impl Screen {
@@ -156,11 +167,16 @@ impl Screen {
         let mut screen = Self {
             output: io::stdout(),
             image_id: std::process::id().max(1),
+            drawn: String::new(),
+            bar: None,
+            scrub: None,
+            note: None,
         };
         terminal::enable_raw_mode()?;
         execute!(
             screen.output,
             terminal::EnterAlternateScreen,
+            EnableMouseCapture,
             cursor::Hide,
             terminal::Clear(terminal::ClearType::All)
         )?;
@@ -177,17 +193,63 @@ impl Screen {
         ffkitty::draw_image(&mut self.output, self.image_id, Self::video_area(), png)
     }
 
-    fn status(&mut self, paused: bool) -> io::Result<()> {
-        let row = Window::current().rows.saturating_sub(1);
+    /// Draws `⏸ 1:23 ━━━●─── 1:42:10` on the last row, without the bar when
+    /// the length is unknown.
+    fn status(&mut self, player: &Player) -> io::Result<()> {
+        let (cols, rows) = terminal::size()?;
+        let shown = self.scrub.unwrap_or_else(|| player.position());
+        let icon = if player.paused() { "⏸" } else { "▶" };
+        let mut line = format!("{icon} {}", clock(shown));
+        self.bar = None;
+        if let Some(total) = player.duration() {
+            let total_text = clock(total);
+            let start = line.chars().count() + 1;
+            let width =
+                (usize::from(cols)).saturating_sub(start + 1 + total_text.chars().count() + 1);
+            if width >= 8 {
+                let fraction = (shown.as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0);
+                let at = (fraction * (width - 1) as f64).round() as usize;
+                let bar: String = (0..width)
+                    .map(|i| match i.cmp(&at) {
+                        std::cmp::Ordering::Less => '━',
+                        std::cmp::Ordering::Equal => '●',
+                        std::cmp::Ordering::Greater => '─',
+                    })
+                    .collect();
+                line = format!("{line} {bar} {total_text}");
+                self.bar = Some((start as u16, width as u16));
+            }
+        }
+        if let Some(note) = &self.note {
+            line = format!("{line}  {note}");
+        }
+        if line == self.drawn {
+            return Ok(());
+        }
         execute!(
             self.output,
-            cursor::MoveTo(0, row),
+            cursor::MoveTo(0, rows.saturating_sub(1)),
             terminal::Clear(terminal::ClearType::CurrentLine)
         )?;
-        if paused {
-            write!(self.output, "\x1b[2m⏸ Paused · Space to resume\x1b[0m")?;
-        }
-        self.output.flush()
+        write!(self.output, "\x1b[2m{line}\x1b[0m")?;
+        self.output.flush()?;
+        self.drawn = line;
+        Ok(())
+    }
+
+    fn seek(&mut self, player: &mut Player, forward: bool, by: Duration) {
+        self.note = player.seek_by(forward, by).err().map(|e| format!("{e:#}"));
+    }
+
+    /// The position under a click on the seek bar.
+    fn bar_position(&self, player: &Player, column: u16, row: u16) -> Option<Duration> {
+        let (start, width) = self.bar?;
+        let total = player.duration()?;
+        let on_row = row == terminal::size().ok()?.1.saturating_sub(1);
+        (on_row || self.scrub.is_some()).then(|| {
+            let offset = column.saturating_sub(start).min(width - 1);
+            total.mul_f64(f64::from(offset) / f64::from(width - 1))
+        })
     }
 
     /// Handles keys for up to `timeout`.
@@ -199,9 +261,9 @@ impl Screen {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     match command(key.code, key.modifiers) {
                         Some(Command::TogglePause) => {
-                            let paused = player.toggle_pause();
-                            self.status(paused)?;
+                            player.toggle_pause();
                         }
+                        Some(Command::Seek(forward, by)) => self.seek(player, forward, by),
                         Some(Command::Exit(exit)) => return Ok(Some(exit)),
                         None => {}
                     }
@@ -211,11 +273,27 @@ impl Screen {
                     if let Some(png) = player.last_frame() {
                         self.draw(png)?;
                     }
-                    self.status(player.paused())?;
+                    self.drawn.clear();
+                }
+                Event::Mouse(mouse) => {
+                    let position = self.bar_position(player, mouse.column, mouse.row);
+                    match (mouse.kind, position) {
+                        (MouseEventKind::Down(MouseButton::Left), Some(to))
+                        | (MouseEventKind::Drag(MouseButton::Left), Some(to)) => {
+                            self.scrub = Some(to);
+                        }
+                        (MouseEventKind::Up(MouseButton::Left), _) => {
+                            if let Some(to) = self.scrub.take() {
+                                self.note = player.seek_to(to).err().map(|e| format!("{e:#}"));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
         }
+        self.status(player)?;
         Ok(None)
     }
 }
@@ -223,14 +301,30 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = ffkitty::clear_image(&mut self.output, self.image_id);
-        let _ = execute!(self.output, terminal::LeaveAlternateScreen, cursor::Show);
+        let _ = execute!(
+            self.output,
+            DisableMouseCapture,
+            terminal::LeaveAlternateScreen,
+            cursor::Show
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
 
 enum Command {
     TogglePause,
+    /// Forward or back, by this much.
+    Seek(bool, Duration),
     Exit(Exit),
+}
+
+/// `1:23` or, from an hour up, `1:02:03`.
+fn clock(time: Duration) -> String {
+    let secs = time.as_secs();
+    match secs / 3600 {
+        0 => format!("{}:{:02}", secs / 60, secs % 60),
+        hours => format!("{hours}:{:02}:{:02}", secs / 60 % 60, secs % 60),
+    }
 }
 
 fn command(code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
@@ -239,6 +333,17 @@ fn command(code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
             Some(Command::Exit(Exit::Interrupted))
         }
         KeyCode::Char(' ') => Some(Command::TogglePause),
+        KeyCode::Left | KeyCode::Right => {
+            let by = if modifiers.contains(KeyModifiers::SHIFT) {
+                60
+            } else {
+                10
+            };
+            Some(Command::Seek(
+                code == KeyCode::Right,
+                Duration::from_secs(by),
+            ))
+        }
         KeyCode::Char('q') | KeyCode::Esc => Some(Command::Exit(Exit::Quit)),
         _ => None,
     }
@@ -264,5 +369,18 @@ mod tests {
             Some(Command::Exit(Exit::Quit))
         ));
         assert!(command(KeyCode::Char('c'), none).is_none());
+        let by = |code, modifiers| match command(code, modifiers) {
+            Some(Command::Seek(forward, by)) => Some((forward, by.as_secs())),
+            _ => None,
+        };
+        assert_eq!(by(KeyCode::Left, none), Some((false, 10)));
+        assert_eq!(by(KeyCode::Right, none), Some((true, 10)));
+        assert_eq!(by(KeyCode::Right, KeyModifiers::SHIFT), Some((true, 60)));
+    }
+
+    #[test]
+    fn formats_a_clock() {
+        assert_eq!(clock(Duration::from_secs(75)), "1:15");
+        assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
     }
 }
