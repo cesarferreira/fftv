@@ -11,4 +11,4 @@ mod player;
 mod terminal;
 
 pub use player::{Input, Options, Player, Poll};
-pub use terminal::{Area, Window, clear_image, draw_image};
+pub use terminal::{Area, Window, clear_image, draw_image, image_cells};
