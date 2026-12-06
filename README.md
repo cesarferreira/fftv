@@ -23,7 +23,7 @@
 
 ## Install
 
-Requires [Rust](https://rustup.rs) **1.100+**, `ffmpeg` on `PATH`, and a terminal that supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), such as Kitty or Ghostty. Audio playback also requires `ffplay`, which ships with many FFmpeg packages.
+Requires [Rust](https://rustup.rs) **1.100+**, `ffmpeg` on `PATH`, and a terminal that supports the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), such as Kitty or Ghostty. Audio plays through the system's default output device; on Linux, building needs the ALSA development headers (`libasound2-dev` on Debian and Ubuntu).
 
 ```bash
 cargo install --path .
@@ -43,7 +43,7 @@ Stream the *Big Buck Bunny* trailer from W3C.
 ffkitty 'https://media.w3.org/2010/05/bunny/trailer.mp4'
 ```
 
-Playback fits the terminal and restores the previous screen when it ends. Press **Ctrl+C** to stop. Lower the frame rate or maximum image size if the terminal connection is slow.
+Playback fits the terminal and restores the previous screen when it ends. Press **Ctrl+C** to stop. Video follows the audio clock, so a slow terminal drops frames instead of drifting out of sync. Lower the frame rate or maximum image size if playback looks choppy.
 
 An IPTV frontend can pass a provider's stream URL on standard input while leaving terminal output attached. `--url-stdin` keeps the URL out of the `ffkitty` command line. FFmpeg receives it as a subprocess argument.
 
