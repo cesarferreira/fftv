@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use ffkitty::{Options, Window};
 use fftv::catalog;
+use fftv::xtream::XtreamClient;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,7 +84,8 @@ fn main() -> Result<()> {
                 StreamFormat::M3u8 => "m3u8",
             };
             eprintln!("Loading channels…");
-            catalog::load_xtream(&server, &username, &password, extension)?
+            let client = XtreamClient::new(&server, &username, &password)?;
+            catalog::load_xtream(&client, extension)?
         }
         Source::M3u { input } => {
             forget_credentials();

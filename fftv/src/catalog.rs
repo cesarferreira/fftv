@@ -10,7 +10,37 @@ use std::path::Path;
 use ureq::ResponseExt;
 use url::Url;
 
+/// What a catalog entry plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Live,
+    Movie,
+    /// A series; selecting it lists its episodes rather than playing.
+    Series,
+    Episode,
+}
+
+impl Kind {
+    fn section(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Movie => "movie",
+            Self::Series | Self::Episode => "series",
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Channel {
+    pub kind: Kind,
+    /// Plot summary, when the provider supplies one.
+    pub plot: String,
+    /// Provider rating out of ten, e.g. `7.1`.
+    pub rating: String,
+    /// Year, genre and similar, joined for display.
+    pub meta: String,
+    /// Length of an episode, when known.
+    pub runtime: Option<std::time::Duration>,
     pub key: String,
     pub name: String,
     pub group: String,
@@ -20,6 +50,7 @@ pub struct Channel {
     search: String,
 }
 
+#[derive(Clone)]
 pub struct XtreamChannelIds {
     /// Live stream ID used by the per-channel player API.
     pub stream_id: u64,
@@ -29,6 +60,7 @@ pub struct XtreamChannelIds {
 
 impl Channel {
     fn new(
+        kind: Kind,
         key: String,
         name: &str,
         group: &str,
@@ -45,6 +77,11 @@ impl Channel {
         let group = display_text(group);
         let search = format!("{name}\n{group}\n{id}").to_lowercase();
         Self {
+            kind,
+            plot: String::new(),
+            rating: String::new(),
+            meta: String::new(),
+            runtime: None,
             key,
             name,
             group,
@@ -66,27 +103,15 @@ fn display_text(text: &str) -> String {
         .collect()
 }
 
-pub fn load_xtream(
-    server: &str,
-    username: &str,
-    password: &str,
-    extension: &str,
-) -> Result<Vec<Channel>> {
-    let client = XtreamClient::new(server, username, password)?;
+pub fn load_xtream(client: &XtreamClient, extension: &str) -> Result<Vec<Channel>> {
     let streams: Vec<XtreamChannel> = client
         .request_json("get_live_streams", &[])
         .context("could not load the provider's live channels")?;
-    let categories: Vec<XtreamCategory> = client
-        .request_json("get_live_categories", &[])
-        .unwrap_or_default();
-    let groups = categories
-        .into_iter()
-        .map(|category| (category.category_id.into_string(), category.category_name))
-        .collect();
+    let groups = categories(client, "get_live_categories");
     let channels = xtream_channels(
         &client.server,
-        username,
-        password,
+        client.username(),
+        client.password(),
         extension,
         streams,
         &groups,
@@ -98,6 +123,187 @@ pub fn load_xtream(
     Ok(channels)
 }
 
+fn categories(client: &XtreamClient, action: &str) -> HashMap<String, String> {
+    let categories: Vec<XtreamCategory> = client.request_json(action, &[]).unwrap_or_default();
+    categories
+        .into_iter()
+        .map(|category| (category.category_id.into_string(), category.category_name))
+        .collect()
+}
+
+/// `{server}/{section}/{username}/{password}/{file}`, percent-encoded.
+fn media_url(server: &Url, section: &str, username: &str, password: &str, file: &str) -> Url {
+    let mut url = server.clone();
+    url.path_segments_mut()
+        .expect("HTTP URL has a path")
+        .pop_if_empty()
+        .extend([section, username, password, file]);
+    url
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A rating worth showing: providers send `0` for "unrated".
+fn rating(value: &Value) -> String {
+    text(value)
+        .parse::<f32>()
+        .ok()
+        .filter(|rating| *rating > 0.0)
+        .map_or_else(String::new, |rating| format!("{rating:.1}"))
+}
+
+pub fn load_movies(client: &XtreamClient) -> Result<Vec<Channel>> {
+    let streams: Vec<Value> = client
+        .request_json("get_vod_streams", &[])
+        .context("could not load the provider's movies")?;
+    let groups = categories(client, "get_vod_categories");
+    Ok(streams
+        .iter()
+        .filter_map(|movie| {
+            let id = text(&movie["stream_id"]);
+            id.parse::<u64>().ok().filter(|&id| id > 0)?;
+            let extension = Some(text(&movie["container_extension"]))
+                .filter(|extension| !extension.is_empty())
+                .unwrap_or_else(|| "mp4".into());
+            let url = media_url(
+                &client.server,
+                Kind::Movie.section(),
+                client.username(),
+                client.password(),
+                &format!("{id}.{extension}"),
+            );
+            let group = groups
+                .get(&text(&movie["category_id"]))
+                .map_or("", String::as_str);
+            let key = favorite_key(&[client.server.as_str(), "movie", &id]);
+            let mut channel = Channel::new(
+                Kind::Movie,
+                key,
+                &text(&movie["name"]),
+                group,
+                &id,
+                url,
+                None,
+            );
+            channel.rating = rating(&movie["rating"]);
+            Some(channel)
+        })
+        .collect())
+}
+
+pub fn load_series(client: &XtreamClient) -> Result<Vec<Channel>> {
+    let series: Vec<Value> = client
+        .request_json("get_series", &[])
+        .context("could not load the provider's series")?;
+    let groups = categories(client, "get_series_categories");
+    Ok(series
+        .iter()
+        .filter_map(|show| {
+            let id = text(&show["series_id"]);
+            let series_id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
+            let group = groups
+                .get(&text(&show["category_id"]))
+                .map_or("", String::as_str);
+            let key = favorite_key(&[client.server.as_str(), "series", &id]);
+            // Not playable itself; episodes get their own URLs.
+            let mut channel = Channel::new(
+                Kind::Series,
+                key,
+                &text(&show["name"]),
+                group,
+                &id,
+                client.server.clone(),
+                Some(XtreamChannelIds {
+                    stream_id: series_id,
+                    epg_channel_id: None,
+                }),
+            );
+            channel.plot = text(&show["plot"]);
+            channel.rating = rating(&show["rating"]);
+            let year = text(&show["releaseDate"])
+                .chars()
+                .take(4)
+                .collect::<String>();
+            channel.meta = [year, text(&show["genre"])]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some(channel)
+        })
+        .collect())
+}
+
+/// Lists a series' episodes, season by season.
+pub fn load_episodes(client: &XtreamClient, series: &Channel) -> Result<Vec<Channel>> {
+    let id = series
+        .xtream
+        .as_ref()
+        .context("not a series")?
+        .stream_id
+        .to_string();
+    let info: Value = client
+        .request_json("get_series_info", &[("series_id", &id)])
+        .context("could not load the episodes")?;
+    let mut seasons: Vec<(u64, &Vec<Value>)> = info["episodes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(season, episodes)| Some((season.parse().ok()?, episodes.as_array()?)))
+        .collect();
+    seasons.sort_by_key(|&(season, _)| season);
+    let mut episodes = Vec::new();
+    for (season, list) in seasons {
+        for episode in list {
+            let episode_id = text(&episode["id"]);
+            if episode_id.is_empty() {
+                continue;
+            }
+            let extension = Some(text(&episode["container_extension"]))
+                .filter(|extension| !extension.is_empty())
+                .unwrap_or_else(|| "mp4".into());
+            let url = media_url(
+                &client.server,
+                Kind::Episode.section(),
+                client.username(),
+                client.password(),
+                &format!("{episode_id}.{extension}"),
+            );
+            let number = episode["episode_num"].as_u64().unwrap_or(0);
+            let title = text(&episode["title"]);
+            let name = format!(
+                "E{number:02} · {}",
+                title.rsplit(" - ").next().unwrap_or(&title)
+            );
+            let key = favorite_key(&[client.server.as_str(), "episode", &episode_id]);
+            let mut channel = Channel::new(
+                Kind::Episode,
+                key,
+                &name,
+                &format!("Season {season}"),
+                &episode_id,
+                url,
+                None,
+            );
+            channel.plot = text(&episode["info"]["plot"]);
+            channel.rating = rating(&episode["info"]["rating"]);
+            channel.runtime = episode["info"]["duration_secs"]
+                .as_u64()
+                .filter(|&secs| secs > 0)
+                .map(std::time::Duration::from_secs);
+            episodes.push(channel);
+        }
+    }
+    ensure!(!episodes.is_empty(), "this series has no episodes");
+    Ok(episodes)
+}
+
 fn xtream_channels(
     server: &Url,
     username: &str,
@@ -106,12 +312,6 @@ fn xtream_channels(
     streams: Vec<XtreamChannel>,
     groups: &HashMap<String, String>,
 ) -> Vec<Channel> {
-    let mut stream_base = server.clone();
-    stream_base
-        .path_segments_mut()
-        .expect("HTTP URL has a path")
-        .pop_if_empty()
-        .extend(["live", username, password]);
     streams
         .into_iter()
         .filter_map(|stream| {
@@ -126,11 +326,13 @@ fn xtream_channels(
                 .category_id
                 .and_then(|id| groups.get(&id.into_string()))
                 .map_or("", String::as_str);
-            let mut stream_url = stream_base.clone();
-            stream_url
-                .path_segments_mut()
-                .expect("HTTP URL has a path")
-                .push(&format!("{id}.{extension}"));
+            let stream_url = media_url(
+                server,
+                Kind::Live.section(),
+                username,
+                password,
+                &format!("{id}.{extension}"),
+            );
             let key = favorite_key(&[server.as_str(), &id]);
             let name = if stream.name.trim().is_empty() {
                 &id
@@ -142,6 +344,7 @@ fn xtream_channels(
                 epg_channel_id,
             };
             Some(Channel::new(
+                Kind::Live,
                 key,
                 name,
                 group,
@@ -229,7 +432,12 @@ fn parse_m3u(text: &str, source: &str, base: Option<&Url>) -> Result<Vec<Channel
             } else {
                 favorite_key(&[source, url.as_str()])
             };
-            channels.push(Channel::new(key, title, group, id, url, None));
+            let kind = match url.path_segments().and_then(|mut parts| parts.next()) {
+                Some("movie") => Kind::Movie,
+                Some("series") => Kind::Episode,
+                _ => Kind::Live,
+            };
+            channels.push(Channel::new(kind, key, title, group, id, url, None));
         }
     }
     ensure!(
