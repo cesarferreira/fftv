@@ -69,7 +69,7 @@ fftv xtream 'https://provider.example:8443' --username 'YOUR_USERNAME'
 
 In the public example, search for `Canal Universidad` to try a live channel.
 
-`fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers.
+For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers.
 
 Type to search by channel name, group, or ID. Use the arrow keys or mouse wheel to move, and press Enter or double-click to watch. Click the star or press Ctrl+F to save a favorite. Click **Favorites** or press Tab to filter. Ctrl+C stops playback and returns to the channel browser. Esc clears the search or closes the browser.
 
