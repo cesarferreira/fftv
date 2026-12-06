@@ -53,7 +53,7 @@ printf '%s\n' "$STREAM_URL" | ffkitty --url-stdin
 
 ## IPTV with fftv
 
-`fftv` is the companion channel browser in this Cargo workspace. Install it alongside `ffkitty`.
+`fftv` is the companion channel browser in this Cargo workspace. It plays channels in a pane beside the channel list, using the same player as `ffkitty`.
 
 ```bash
 cargo install --path fftv
@@ -71,7 +71,21 @@ In the public example, search for `Canal Universidad` to try a live channel.
 
 For an Xtream stream URL containing `/live/`, use everything before `/live/` as the provider URL, including the scheme and port. `fftv` prompts for the provider password without echoing it. `FFTV_USERNAME` and `FFTV_PASSWORD` can also supply credentials at runtime. Favorites are saved locally as channel identifiers.
 
-Type to search by channel name, group, or ID. Use the arrow keys or mouse wheel to move, and press Enter or double-click to watch. Click the star or press Ctrl+F to save a favorite. Click **Favorites** or press Tab to filter. Ctrl+C stops playback and returns to the channel browser. Esc clears the search or closes the browser.
+The channel list sits on the left and the player on the right.
+
+| Key | Action |
+| --- | --- |
+| ↑ ↓, PgUp, PgDn, mouse wheel | Move through channels |
+| Enter or double-click | Play the selected channel |
+| Space or click the video | Pause or resume |
+| `f` | Maximize the video or return to the list |
+| `/` | Search by channel name, group, or ID. Enter or Esc finishes |
+| Tab or click **Favorites** | Show only favorites |
+| Ctrl+F or click the star | Save or remove a favorite |
+| Esc | Leave full screen, then search, then clear the query, then quit |
+| `q` or Ctrl+C | Quit |
+
+Pausing a live channel stops reading the stream, so some providers drop the connection after a long pause. Select the channel again to reconnect.
 
 ## License
 

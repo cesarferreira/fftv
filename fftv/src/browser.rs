@@ -1,6 +1,5 @@
 use crate::catalog::Channel;
 use crate::favorites::Favorites;
-use crate::player::Player;
 use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
@@ -11,59 +10,176 @@ use crossterm::execute;
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use ffkitty::{Area, Input, Options, Player, Poll};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal};
+use std::ffi::OsString;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub fn browse(channels: Vec<Channel>, favorites: Favorites, player: &Player) -> Result<()> {
+/// How often the interface wakes when nothing else is due.
+const IDLE: Duration = Duration::from_millis(100);
+
+pub fn browse(
+    channels: Vec<Channel>,
+    favorites: Favorites,
+    options: Options,
+    interrupted: &AtomicBool,
+) -> Result<()> {
     let mut browser = Browser::new(channels, favorites);
     let mut session = Session::open()?;
-    while !player.interrupted() {
-        let mut areas = HitAreas::default();
-        session.terminal.draw(|frame| areas = browser.draw(frame))?;
-        let action = loop {
-            if player.interrupted() {
-                return Ok(());
+    let mut playback: Option<Playback> = None;
+    let image_id = std::process::id().max(1);
+    let mut areas = HitAreas::default();
+    let mut dirty = true;
+    // Where the current frame is drawn; `None` forces the next draw.
+    let mut placed: Option<Rect> = None;
+
+    while !interrupted.load(Ordering::Relaxed) {
+        if dirty {
+            let state = playback.as_ref().map(Playback::state);
+            session
+                .terminal
+                .draw(|frame| areas = browser.draw(frame, state.as_ref()))?;
+            dirty = false;
+        }
+
+        let mut wait = IDLE;
+        if let Some(playing) = &mut playback {
+            let video = areas.video.filter(|area| !area.is_empty());
+            if placed != video {
+                if let (Some(area), Some(png)) = (video, playing.player.last_frame()) {
+                    ffkitty::draw_image(session.backend(), image_id, cells(area), png)?;
+                }
+                placed = video;
             }
-            if event::poll(Duration::from_millis(100))? {
-                match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        break browser.key(key, areas.list.height);
+            match playing.player.poll() {
+                Poll::Frame(png) => {
+                    if let Some(area) = video {
+                        ffkitty::draw_image(session.backend(), image_id, cells(area), png)?;
                     }
-                    Event::Mouse(mouse)
-                        if matches!(
-                            mouse.kind,
-                            MouseEventKind::Down(MouseButton::Left)
-                                | MouseEventKind::ScrollUp
-                                | MouseEventKind::ScrollDown
-                        ) =>
-                    {
-                        break browser.mouse(mouse, areas);
+                    if !playing.started {
+                        playing.started = true;
+                        dirty = true;
                     }
-                    Event::Resize(..) => break Action::Continue,
-                    _ => {}
+                    wait = Duration::ZERO;
+                }
+                Poll::Wait(next) => wait = next.min(IDLE),
+                Poll::Ended => {
+                    let ended = playback.take().expect("playback is active");
+                    browser.message = ended
+                        .player
+                        .finish()
+                        .err()
+                        .map(|error| format!("{}: {error:#}", ended.name));
+                    browser.fullscreen = false;
+                    ffkitty::clear_image(session.backend(), image_id)?;
+                    placed = None;
+                    dirty = true;
                 }
             }
+        }
+
+        if !event::poll(wait)? {
+            continue;
+        }
+        let action = match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                browser.key(key, areas.list.height)
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                ) =>
+            {
+                browser.mouse(mouse, areas)
+            }
+            Event::Resize(..) => {
+                // Resizing clears the screen, which removes the image.
+                placed = None;
+                Action::Continue
+            }
+            _ => continue,
         };
+        dirty = true;
         match action {
+            Action::Continue => {}
+            Action::Exit => break,
             Action::Play => {
-                if let Some(channel) = browser.selected() {
-                    session.leave()?;
-                    let result = player.play(&channel.url);
-                    session = Session::open()?;
-                    browser.message = result.err().map(|error| format!("{error:#}"));
+                let Some(channel) = browser.selected() else {
+                    continue;
+                };
+                let name = channel.name.clone();
+                let input = Input::Url(OsString::from(channel.url.as_str()));
+                // Stop the old stream before the new one claims the audio device.
+                drop(playback.take());
+                ffkitty::clear_image(session.backend(), image_id)?;
+                placed = None;
+                browser.message = None;
+                match Player::start(&input, options) {
+                    Ok(player) => {
+                        playback = Some(Playback {
+                            player,
+                            name,
+                            started: false,
+                        });
+                    }
+                    Err(error) => browser.message = Some(format!("{name}: {error:#}")),
                 }
             }
-            Action::Exit => break,
-            Action::Continue => {}
+            Action::TogglePause => {
+                if let Some(playing) = &mut playback {
+                    playing.player.toggle_pause();
+                }
+            }
+            Action::ToggleFullscreen => {
+                browser.fullscreen = playback.is_some() && !browser.fullscreen;
+            }
         }
     }
+    drop(playback);
+    ffkitty::clear_image(session.backend(), image_id)?;
     Ok(())
+}
+
+fn cells(area: Rect) -> Area {
+    Area {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    }
+}
+
+struct Playback {
+    player: Player,
+    name: String,
+    started: bool,
+}
+
+impl Playback {
+    fn state(&self) -> NowPlaying {
+        NowPlaying {
+            name: self.name.clone(),
+            started: self.started,
+            paused: self.player.paused(),
+        }
+    }
+}
+
+/// What the player pane shows.
+struct NowPlaying {
+    name: String,
+    started: bool,
+    paused: bool,
 }
 
 struct Session {
@@ -88,6 +204,10 @@ impl Session {
             MoveTo(0, 0)
         )?;
         Ok(session)
+    }
+
+    fn backend(&mut self) -> &mut CrosstermBackend<io::Stdout> {
+        self.terminal.backend_mut()
     }
 
     fn leave(&mut self) -> io::Result<()> {
@@ -115,12 +235,17 @@ impl Drop for Session {
 struct HitAreas {
     list: Rect,
     favorites: Rect,
+    /// Where video frames go, when the player pane is visible.
+    video: Option<Rect>,
 }
 
+#[derive(Debug, PartialEq)]
 enum Action {
     Continue,
     Exit,
     Play,
+    TogglePause,
+    ToggleFullscreen,
 }
 
 struct Browser {
@@ -128,6 +253,10 @@ struct Browser {
     favorites: Favorites,
     favorites_only: bool,
     query: String,
+    /// Whether typing goes into the search box.
+    searching: bool,
+    /// Whether the video fills the terminal.
+    fullscreen: bool,
     visible: Vec<usize>,
     list: ListState,
     last_click: Option<(usize, Instant)>,
@@ -141,6 +270,8 @@ impl Browser {
             favorites,
             favorites_only: false,
             query: String::new(),
+            searching: false,
+            fullscreen: false,
             visible: Vec::new(),
             list: ListState::default(),
             last_click: None,
@@ -211,36 +342,74 @@ impl Browser {
 
     fn key(&mut self, key: KeyEvent, list_height: u16) -> Action {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = list_height.max(1) as isize;
+        // Keys that work the same while browsing and searching.
         match (key.code, control) {
             (KeyCode::Char('c'), true) => return Action::Exit,
             (KeyCode::Char('f'), true) => self.toggle_favorite(),
-            (KeyCode::Enter, _) => return Action::Play,
             (KeyCode::Tab | KeyCode::BackTab, _) => self.toggle_view(),
             (KeyCode::Up, _) => self.move_selection(-1),
             (KeyCode::Down, _) => self.move_selection(1),
-            (KeyCode::PageUp, _) => self.move_selection(-(list_height.max(1) as isize)),
-            (KeyCode::PageDown, _) => self.move_selection(list_height.max(1) as isize),
-            (KeyCode::Esc, _) if self.query.is_empty() => return Action::Exit,
-            (KeyCode::Esc, _) => {
-                self.query.clear();
-                self.filter(None);
+            (KeyCode::PageUp, _) => self.move_selection(-page),
+            (KeyCode::PageDown, _) => self.move_selection(page),
+            (KeyCode::Esc, _) => return self.back(),
+            _ if self.searching => self.search_key(key),
+            (KeyCode::Enter, _) => return Action::Play,
+            (KeyCode::Char(' '), _) => return Action::TogglePause,
+            (KeyCode::Char('f'), _) => return Action::ToggleFullscreen,
+            (KeyCode::Char('/'), _) => {
+                self.searching = true;
+                self.fullscreen = false;
             }
-            (KeyCode::Backspace, _) => {
-                self.query.pop();
-                self.filter(None);
-            }
-            (KeyCode::Char(character), false) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.query.push(character);
-                self.filter(None);
-            }
+            (KeyCode::Char('q'), _) => return Action::Exit,
             _ => {}
         }
         Action::Continue
     }
 
+    /// Esc steps back one level: full screen, then search, then the query,
+    /// and finally quits.
+    fn back(&mut self) -> Action {
+        if self.fullscreen {
+            self.fullscreen = false;
+        } else if self.searching {
+            self.searching = false;
+        } else if !self.query.is_empty() {
+            self.query.clear();
+            self.filter(None);
+        } else {
+            return Action::Exit;
+        }
+        Action::Continue
+    }
+
+    fn search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.filter(None);
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.query.push(character);
+                self.filter(None);
+            }
+            _ => {}
+        }
+    }
+
     fn mouse(&mut self, mouse: MouseEvent, areas: HitAreas) -> Action {
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if areas.video.is_some_and(|video| video.contains(position)) =>
+            {
+                return Action::TogglePause;
+            }
             MouseEventKind::Down(MouseButton::Left) if areas.favorites.contains(position) => {
                 self.toggle_view()
             }
@@ -270,19 +439,38 @@ impl Browser {
         Action::Continue
     }
 
-    fn draw(&mut self, frame: &mut Frame) -> HitAreas {
-        let [top, body, footer] = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(1),
-            Constraint::Length(2),
-        ])
-        .areas(frame.area());
+    fn draw(&mut self, frame: &mut Frame, playing: Option<&NowPlaying>) -> HitAreas {
+        if self.fullscreen && playing.is_some() {
+            return self.draw_fullscreen(frame, playing);
+        }
+        let [main, footer] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .areas(main);
+        let [top, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(left);
         let [search, favorites] =
-            Layout::horizontal([Constraint::Min(10), Constraint::Length(16)]).areas(top);
-        frame.render_widget(
-            Paragraph::new(self.query.as_str()).block(Block::bordered().title(" Search ")),
-            search,
-        );
+            Layout::horizontal([Constraint::Min(10), Constraint::Length(15)]).areas(top);
+
+        let (query, search_block) = if self.searching {
+            (
+                Line::from(vec![Span::raw(&self.query), "▏".cyan()]),
+                Block::bordered()
+                    .title(" Search ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+        } else if self.query.is_empty() {
+            (
+                Line::from("Press / to search".dim()),
+                Block::bordered().title(" Search "),
+            )
+        } else {
+            (
+                Line::from(self.query.as_str()),
+                Block::bordered().title(" Search "),
+            )
+        };
+        frame.render_widget(Paragraph::new(query).block(search_block), search);
         let favorite_button = if self.favorites_only {
             "★ Favorites".yellow().bold()
         } else {
@@ -329,12 +517,79 @@ impl Browser {
             frame.render_stateful_widget(channels, body, &mut self.list);
         }
 
+        let video = self.draw_player(frame, right, playing);
         let help = self.message.as_deref().map_or_else(
-            || "↑↓ Select · Enter or double-click to play · Ctrl+F or click ★ · Tab Favorites · Esc Back".dim(),
+            || {
+                if self.searching {
+                    "Type to search · ↑↓ Select · Enter or Esc Done".dim()
+                } else {
+                    "↑↓ Select · Enter Play · Space Pause · f Full screen · / Search · Tab Favorites · Ctrl+F ★ · q Quit".dim()
+                }
+            },
             |message| message.yellow(),
         );
         frame.render_widget(Paragraph::new(help).wrap(Wrap { trim: true }), footer);
-        HitAreas { list, favorites }
+        HitAreas {
+            list,
+            favorites,
+            video,
+        }
+    }
+
+    /// Draws the player pane and returns where video frames go.
+    fn draw_player(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        playing: Option<&NowPlaying>,
+    ) -> Option<Rect> {
+        let Some(playing) = playing else {
+            let block = Block::bordered().title(" Player ");
+            let hint = Paragraph::new("Select a channel and press Enter".dim())
+                .centered()
+                .block(block);
+            frame.render_widget(hint, area);
+            return None;
+        };
+        let state = if playing.paused { "⏸" } else { "▶" };
+        let block = Block::bordered()
+            .title(format!(" {state} {} ", playing.name))
+            .border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if !playing.started {
+            let [_, middle, _] = Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .areas(inner);
+            frame.render_widget(Paragraph::new("Connecting…".dim()).centered(), middle);
+        }
+        Some(inner)
+    }
+
+    fn draw_fullscreen(&self, frame: &mut Frame, playing: Option<&NowPlaying>) -> HitAreas {
+        let [video, status] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+        let line = match playing {
+            Some(playing) if playing.paused => {
+                format!(
+                    "⏸ {} · Space Resume · f or Esc Exit full screen",
+                    playing.name
+                )
+            }
+            Some(playing) => format!(
+                "▶ {} · Space Pause · f or Esc Exit full screen",
+                playing.name
+            ),
+            None => String::new(),
+        };
+        frame.render_widget(Paragraph::new(line.dim()), status);
+        HitAreas {
+            video: Some(video),
+            ..HitAreas::default()
+        }
     }
 }
 
@@ -343,9 +598,7 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    #[test]
-    fn mouse_scrolls_stars_filters_and_plays_a_channel() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+    fn browser(directory: &tempfile::TempDir) -> Result<Browser> {
         let playlist = directory.path().join("test.m3u");
         std::fs::write(
             &playlist,
@@ -353,10 +606,28 @@ mod tests {
         )?;
         let channels = crate::catalog::load_m3u(&playlist.to_string_lossy())?;
         let favorites = Favorites::open(Some(directory.path().join("favorites.json")))?;
-        let mut browser = Browser::new(channels, favorites);
+        Ok(Browser::new(channels, favorites))
+    }
+
+    fn press(browser: &mut Browser, code: KeyCode) -> Action {
+        browser.key(KeyEvent::new(code, KeyModifiers::NONE), 10)
+    }
+
+    fn playing(paused: bool) -> NowPlaying {
+        NowPlaying {
+            name: "First".into(),
+            started: true,
+            paused,
+        }
+    }
+
+    #[test]
+    fn mouse_scrolls_stars_filters_and_plays_a_channel() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
         let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
         let mut areas = HitAreas::default();
-        terminal.draw(|frame| areas = browser.draw(frame))?;
+        terminal.draw(|frame| areas = browser.draw(frame, None))?;
 
         let event = |kind, column, row| MouseEvent {
             kind,
@@ -376,8 +647,76 @@ mod tests {
         assert_eq!(browser.selected().unwrap().name, "First");
 
         let channel = event(left, areas.list.x + 5, areas.list.y);
-        assert!(matches!(browser.mouse(channel, areas), Action::Continue));
-        assert!(matches!(browser.mouse(channel, areas), Action::Play));
+        assert_eq!(browser.mouse(channel, areas), Action::Continue);
+        assert_eq!(browser.mouse(channel, areas), Action::Play);
+        Ok(())
+    }
+
+    #[test]
+    fn letters_are_shortcuts_until_slash_starts_a_search() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
+        assert_eq!(press(&mut browser, KeyCode::Char(' ')), Action::TogglePause);
+        assert_eq!(
+            press(&mut browser, KeyCode::Char('f')),
+            Action::ToggleFullscreen
+        );
+        assert_eq!(press(&mut browser, KeyCode::Enter), Action::Play);
+        assert!(browser.query.is_empty());
+
+        press(&mut browser, KeyCode::Char('/'));
+        for character in "sec f".chars() {
+            assert_eq!(
+                press(&mut browser, KeyCode::Char(character)),
+                Action::Continue
+            );
+        }
+        assert_eq!(browser.query, "sec f");
+        assert_eq!(press(&mut browser, KeyCode::Enter), Action::Continue);
+        assert!(!browser.searching);
+        assert_eq!(press(&mut browser, KeyCode::Char('q')), Action::Exit);
+        Ok(())
+    }
+
+    #[test]
+    fn escape_steps_back_one_level_at_a_time() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
+        press(&mut browser, KeyCode::Char('/'));
+        press(&mut browser, KeyCode::Char('s'));
+        browser.fullscreen = true;
+
+        assert_eq!(press(&mut browser, KeyCode::Esc), Action::Continue);
+        assert!(!browser.fullscreen && browser.searching);
+        assert_eq!(press(&mut browser, KeyCode::Esc), Action::Continue);
+        assert!(!browser.searching);
+        assert_eq!(browser.query, "s");
+        assert_eq!(press(&mut browser, KeyCode::Esc), Action::Continue);
+        assert!(browser.query.is_empty());
+        assert_eq!(press(&mut browser, KeyCode::Esc), Action::Exit);
+        Ok(())
+    }
+
+    #[test]
+    fn video_sits_beside_the_list_or_fills_the_screen() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut browser = browser(&directory)?;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut areas = HitAreas::default();
+
+        terminal.draw(|frame| areas = browser.draw(frame, None))?;
+        assert_eq!(areas.video, None);
+
+        let now = playing(false);
+        terminal.draw(|frame| areas = browser.draw(frame, Some(&now)))?;
+        let video = areas.video.unwrap();
+        assert!(video.x > areas.list.right());
+        assert_eq!(video.right(), 99);
+
+        browser.fullscreen = true;
+        terminal.draw(|frame| areas = browser.draw(frame, Some(&now)))?;
+        assert_eq!(areas.video, Some(Rect::new(0, 0, 100, 29)));
+        assert_eq!(areas.list, Rect::default());
         Ok(())
     }
 }
