@@ -22,9 +22,11 @@
 The workspace has two crates: `ffkitty/` is the player and its command, and `fftv/` is the IPTV browser that depends on it.
 
 ```bash
-cargo install --path ffkitty   # video player
-cargo install --path fftv      # IPTV browser
+cargo install ffkitty   # video player
+cargo install fftv      # IPTV browser
 ```
+
+From a checkout, use `cargo install --path ffkitty` and `cargo install --path fftv`.
 
 ## Quick start
 
