@@ -5,7 +5,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/cesarferreira/fftv/actions/workflows/rust-tests.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/cesarferreira/fftv/rust-tests.yml?branch=main&logo=github&color=007ACC&label=tests"></a>
+    <a href="https://github.com/cesarferreira/fftv/actions/workflows/rust-tests.yml"><img alt="Tests" src="https://github.com/cesarferreira/fftv/actions/workflows/rust-tests.yml/badge.svg"></a>
     <a href="https://crates.io/crates/ffkitty"><img alt="Crates.io" src="https://img.shields.io/crates/v/ffkitty?color=blue"></a>
     <a href="https://crates.io/crates/ffkitty"><img alt="Downloads" src="https://img.shields.io/crates/d/ffkitty.svg?color=blue"></a>
     <img alt="Rust" src="https://img.shields.io/badge/rust-1.100+-orange?logo=rust">
