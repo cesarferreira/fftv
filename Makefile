@@ -1,4 +1,4 @@
-.PHONY: all build build-release install install-release clean test ci check fmt lint run demo release
+.PHONY: all build build-release install clean test ci check fmt lint run demo release
 
 LEVEL ?= minor
 
@@ -13,13 +13,8 @@ build:
 build-release:
 	cargo build --workspace --release
 
-# Install debug binaries (ffkitty and fftv) to ~/.cargo/bin
-install:
-	cargo install --path ffkitty --locked --bins --debug --force
-	cargo install --path fftv --locked --bins --debug --force
-
 # Install release binaries (ffkitty and fftv) to ~/.cargo/bin
-install-release:
+install:
 	cargo install --path ffkitty --locked --bins --force
 	cargo install --path fftv --locked --bins --force
 
