@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] - 2026-12-06
+## [0.2.0] - 2026-12-16
 
 ### 🚀 Features
 
@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - Show posters beside movie and series details, with --no-posters to turn them off ([#14](https://github.com/cesarferreira/fftv/issues/14))
 - Open saved streams by name from streams.yaml and add them with fftv add
 - Pause, seek and scrub in the ffkitty player, and split it into its own ffkitty/ folder
+- Make install use the release recipe
 
 ### 🐛 Bug Fixes
 
@@ -37,9 +38,12 @@ All notable changes to this project will be documented in this file.
 ### 📚 Documentation
 
 - Restyle the README and add a screenshot
+- Install ffkitty and fftv from crates.io
+- Use GitHub's tests badge, which works on the private repo
 
 ### ⚙️ Miscellaneous Tasks
 
 - Track Cargo.lock
 - Install FFmpeg so the seek test can make its clip
 - Write the release changelog at the workspace root
+- Attach fftv binaries to GitHub releases
